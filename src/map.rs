@@ -133,6 +133,8 @@ pub(crate) struct SkyView {
     pub position: Vec3,
     pub rotation: Vec3,
     pub rotation_rate: Vec3,
+    pub ambient: [f32; 3],
+    pub lights: Vec<crate::light::Light>,
 }
 
 impl Map {
@@ -184,7 +186,7 @@ impl Map {
             path.file_stem()
                 .is_some_and(|stem| stem.eq_ignore_ascii_case("CityIntro"))
         });
-        let (mut faces, mut collision, sky, zone_actors, missing_bsp_materials) =
+        let (mut faces, mut collision, mut sky, zone_actors, missing_bsp_materials) =
             read_bsp(package, model, &actors, path, city_intro.is_some())
                 .map_err(|error| invalid(format!("Model: {error}")))?;
         if faces.is_empty() {
@@ -252,6 +254,30 @@ impl Map {
         } else {
             zones
         };
+        let mut scene_lights = Vec::new();
+        if city_intro.is_some() || sky.is_some() {
+            let refs: Vec<_> = package
+                .exports
+                .iter()
+                .enumerate()
+                .filter(|(_, actor)| {
+                    matches!(
+                        package.object_name(actor.class),
+                        Some("Light" | "TriggerLight" | "Spotlight")
+                    )
+                })
+                .map(|(index, _)| index as i32 + 1)
+                .collect();
+            for light in read_lights(package, &refs)?.into_values() {
+                if let Some(sky) = &mut sky
+                    && collision.regions.zone_index(light.position()) == Some(sky.zone)
+                {
+                    sky.lights.push(light);
+                } else if city_intro.is_some() {
+                    scene_lights.push(light);
+                }
+            }
+        }
         for prop in &mut props {
             prop.sky_zone = collision.regions.zone_index(prop.position).filter(|&zone| {
                 zone_actors
@@ -446,23 +472,7 @@ impl Map {
                 .map(|path| crate::light::read_coronas(package, path))
                 .transpose()?
                 .unwrap_or_default(),
-            scene_lights: if city_intro.is_some() {
-                let refs: Vec<_> = package
-                    .exports
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, actor)| {
-                        matches!(
-                            package.object_name(actor.class),
-                            Some("Light" | "TriggerLight" | "Spotlight")
-                        )
-                    })
-                    .map(|(index, _)| index as i32 + 1)
-                    .collect();
-                read_lights(package, &refs)?.into_values().collect()
-            } else {
-                Vec::new()
-            },
+            scene_lights,
             faces,
             starts,
             start_teams,
@@ -866,6 +876,8 @@ fn read_bsp(
                     position,
                     rotation,
                     rotation_rate,
+                    ambient: crate::light::zone_ambient(package, actor)?,
+                    lights: Vec::new(),
                 });
                 high_detail = detail;
             }

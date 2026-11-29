@@ -17,7 +17,7 @@ struct Fragment {
     float2 lightUv : TEXCOORD1;
     nointerpolation float4 bounds : TEXCOORD2;
     float inverseDepth : TEXCOORD3;
-    nointerpolation float4 color : COLOR0;
+    float4 color : COLOR0;
 };
 
 Fragment vertex_main(Input input) {

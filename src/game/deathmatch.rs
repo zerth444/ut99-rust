@@ -8590,6 +8590,8 @@ mod tests {
             sky_zone: None,
             rotation: Vec3::default(),
             rotation_rate: Vec3::default(),
+            ambient_glow: 0.0,
+            scale_glow: 1.0,
         });
         let mut game = Match::new(
             &map,

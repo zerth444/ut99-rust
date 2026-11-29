@@ -86,6 +86,53 @@ struct Vertex {
     position: Vec3,
     u: f32,
     v: f32,
+    light: [f32; 3],
+}
+
+impl Vertex {
+    fn point(position: Vec3) -> Self {
+        Self {
+            position,
+            u: 0.0,
+            v: 0.0,
+            light: [1.0; 3],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ModelLighting<'a> {
+    Weapon(&'a WeaponLighting<'a>),
+    Sky(&'a SkyMeshLighting<'a>),
+}
+
+struct SkyMeshLighting<'a> {
+    sky: &'a crate::map::SkyView,
+    prop: &'a crate::props::Prop,
+    initial_axes: [Vec3; 3],
+    angles: Vec3,
+}
+
+impl SkyMeshLighting<'_> {
+    fn sample(&self, point: Vec3, normal: Vec3, time: f32) -> [f32; 3] {
+        let world = |v: Vec3| {
+            let [x, y, z] = self.initial_axes.map(|axis| v.dot(axis));
+            crate::mover::rotate(Vec3(x, y, z), self.angles)
+        };
+        let point = self.prop.position + world(point - self.prop.position);
+        let ambient = self
+            .sky
+            .ambient
+            .map(|channel| channel + self.prop.ambient_glow);
+        crate::light::actor_lighting_with_ambient(
+            &self.sky.lights,
+            point,
+            world(normal),
+            time,
+            ambient,
+        )
+        .map(|channel| (channel * self.prop.scale_glow).clamp(0.0, 1.8))
+    }
 }
 
 struct WeaponLighting<'a> {
@@ -545,17 +592,8 @@ impl Frame {
             {
                 continue;
             }
-            let projected = project(
-                Vertex {
-                    position,
-                    u: 0.0,
-                    v: 0.0,
-                },
-                self.width,
-                self.height,
-                self.zoom,
-            )
-            .position;
+            let projected =
+                project(Vertex::point(position), self.width, self.height, self.zoom).position;
             let size = (0.8 * corona.scale * self.width as f32).round() as i32;
             let (w, h) = corona.texture.size();
             self.translucent_tile(
@@ -583,8 +621,8 @@ impl Frame {
         if view.point(prop.position).2 + prop.radius < NEAR {
             return;
         }
+        let now = prop.rotation + prop.rotation_rate * time;
         if prop.rotation_rate.dot(prop.rotation_rate) > 0.0 {
-            let now = prop.rotation + prop.rotation_rate * time;
             let rotate = crate::mover::rotate;
             let x = rotate(Vec3(1.0, 0.0, 0.0), now);
             let y = rotate(Vec3(0.0, 1.0, 0.0), now);
@@ -602,7 +640,22 @@ impl Frame {
                 .animation
                 .sample(time.min((actor.animation.duration() - 0.001).max(0.0)))
         });
-        self.draw_lit_faces(
+        let lighting = map
+            .sky
+            .as_ref()
+            .filter(|sky| prop.sky_zone == Some(sky.zone))
+            .map(|sky| SkyMeshLighting {
+                sky,
+                prop,
+                angles: now,
+                initial_axes: [
+                    Vec3(1.0, 0.0, 0.0),
+                    Vec3(0.0, 1.0, 0.0),
+                    Vec3(0.0, 0.0, 1.0),
+                ]
+                .map(|axis| crate::mover::rotate(axis, prop.rotation)),
+            });
+        self.draw_model_faces(
             pose.map_or(prop.faces.as_slice(), |pose| pose.current),
             &view,
             time,
@@ -611,6 +664,9 @@ impl Frame {
             None,
             &map.scene_lights,
             parent,
+            None,
+            None,
+            lighting.as_ref().map(ModelLighting::Sky),
             None,
         );
     }
@@ -1187,7 +1243,7 @@ impl Frame {
             None,
             skin,
             None,
-            Some(&lighting),
+            Some(ModelLighting::Weapon(&lighting)),
             None,
         );
         if kind == Weapon::Enforcer
@@ -1222,17 +1278,8 @@ impl Frame {
             },
             |position| {
                 let position = view.point(position);
-                let muzzle = project(
-                    Vertex {
-                        position,
-                        u: 0.0,
-                        v: 0.0,
-                    },
-                    self.width,
-                    self.height,
-                    self.zoom,
-                )
-                .position;
+                let muzzle =
+                    project(Vertex::point(position), self.width, self.height, self.zoom).position;
                 // Let the luminous center clear the front lip while the pistol still
                 // occludes flash pixels behind parts of the animated model.
                 (
@@ -1760,17 +1807,7 @@ impl Frame {
         if position.2 < NEAR {
             return;
         }
-        let screen = project(
-            Vertex {
-                position,
-                u: 0.0,
-                v: 0.0,
-            },
-            self.width,
-            self.height,
-            self.zoom,
-        )
-        .position;
+        let screen = project(Vertex::point(position), self.width, self.height, self.zoom).position;
         let (w, h) = image.size();
         let size = self.focal_length() * screen.2 * scale;
         let width = (w * size).round() as i32;
@@ -1856,17 +1893,8 @@ impl Frame {
         if local.2 < 75.0 || map.collision.ray(view.eye, position - view.eye).is_some() {
             return;
         }
-        let Vec3(x, y, _) = project(
-            Vertex {
-                position: local,
-                u: 0.0,
-                v: 0.0,
-            },
-            self.width,
-            self.height,
-            self.zoom,
-        )
-        .position;
+        let Vec3(x, y, _) =
+            project(Vertex::point(local), self.width, self.height, self.zoom).position;
         if x < 8.0 || x >= self.width as f32 - 8.0 || y < 8.0 || y >= self.height as f32 - 8.0 {
             return;
         }
@@ -2041,11 +2069,7 @@ impl Frame {
         let dimensions = (self.width, self.height);
         let to_screen = |position| {
             project(
-                Vertex {
-                    position,
-                    u: 0.0,
-                    v: 0.0,
-                },
+                Vertex::point(position),
                 dimensions.0,
                 dimensions.1,
                 self.zoom,
@@ -2193,23 +2217,29 @@ impl Frame {
         mover: Option<&crate::mover::Mover>,
         skin: Option<&crate::texture::Texture>,
         palette: Option<(&[usize], &crate::props::characters::Skin)>,
-        weapon_lighting: Option<&WeaponLighting<'_>>,
+        lighting: Option<ModelLighting<'_>>,
         actor_tween: Option<(crate::game::Pose<'_>, f32)>,
     ) {
         let mut transformed = Vec::new();
         let mut clipped = Vec::new();
         let vertex_key = |Vec3(x, y, z): Vec3| [x.to_bits(), y.to_bits(), z.to_bits()];
-        let skin_normals = (skin.is_some() || faces.iter().any(|face| face.flags & 0x10 != 0))
-            .then(|| {
-                let mut normals = HashMap::<_, Vec3>::new();
-                for face in faces {
-                    for &vertex in &face.vertices {
-                        let sum = normals.entry(vertex_key(vertex)).or_default();
-                        *sum = *sum + face.normal;
-                    }
+        let sky_lighting = match lighting {
+            Some(ModelLighting::Sky(sky)) => Some(sky),
+            _ => None,
+        };
+        let skin_normals = (sky_lighting.is_some()
+            || skin.is_some()
+            || faces.iter().any(|face| face.flags & 0x10 != 0))
+        .then(|| {
+            let mut normals = HashMap::<_, Vec3>::new();
+            for face in faces {
+                for &vertex in &face.vertices {
+                    let sum = normals.entry(vertex_key(vertex)).or_default();
+                    *sum = *sum + face.normal;
                 }
-                normals
-            });
+            }
+            normals
+        });
 
         for face in faces.iter().filter(|face| face.sky == sky) {
             let assigned = palette.and_then(|(slots, textures)| {
@@ -2276,6 +2306,19 @@ impl Frame {
                     position: view.point(point),
                     u,
                     v,
+                    light: if flags & 0x0040_0000 == 0 {
+                        sky_lighting.zip(skin_normals.as_ref()).map_or(
+                            [1.0; 3],
+                            |(lighting, normals)| {
+                                let normal = crate::mover::unit(
+                                    normals.get(&vertex_key(vertex)).copied().unwrap_or(normal),
+                                );
+                                lighting.sample(point, normal, time)
+                            },
+                        )
+                    } else {
+                        [1.0; 3]
+                    },
                 }
             }));
             if transformed.iter().all(|p| p.position.2 < NEAR) {
@@ -2288,7 +2331,9 @@ impl Frame {
             }
             let light = if flags & 0x0040_0000 != 0 {
                 [1.0; 3]
-            } else if let Some(lighting) = weapon_lighting {
+            } else if sky_lighting.is_some() {
+                [1.0; 3]
+            } else if let Some(ModelLighting::Weapon(lighting)) = lighting {
                 let center = face
                     .vertices
                     .iter()
@@ -2444,7 +2489,7 @@ impl Frame {
                     uv: [(v.u + pan_u * z) / tw, (v.v + pan_v * z) / th],
                     light_uv: [v.u * du + ou * z, v.v * dv + ov * z],
                     bounds,
-                    color: [r, g, b, mask],
+                    color: [r * v.light[0], g * v.light[1], b * v.light[2], mask],
                 }
             });
             commands.push(Material { texture: id, mode }, &vertices);
@@ -2455,6 +2500,9 @@ impl Frame {
         let top = a.1.min(b.1).min(c.1).floor().max(0.0) as usize;
         let bottom = (a.1.max(b.1).max(c.1).ceil() as usize).min(HEIGHT);
         let inverse_area = area.recip();
+        let vertex_lit = [va.light, vb.light, vc.light]
+            .iter()
+            .any(|light| *light != [1.0; 3]);
         let d_x = [
             (b.1 - c.1) * inverse_area,
             (c.1 - a.1) * inverse_area,
@@ -2501,6 +2549,12 @@ impl Frame {
                                 let color = if let Some(lightmap) = &face.lightmap {
                                     let lighting = lightmap.sample(u, v, colors);
                                     std::array::from_fn(|i| color[i] * lighting[i])
+                                } else if vertex_lit {
+                                    std::array::from_fn(|i| {
+                                        let vertex_gain =
+                                            va.light[i] * w0 + vb.light[i] * w1 + vc.light[i] * w2;
+                                        color[i] * light[i] * vertex_gain * exposure
+                                    })
                                 } else {
                                     std::array::from_fn(|i| color[i] * light[i] * exposure)
                                 };
@@ -2609,6 +2663,9 @@ fn clip_near(vertices: &[Vertex], clipped: &mut Vec<Vertex>) {
                 position: previous.position + (current.position - previous.position) * fraction,
                 u: previous.u + (current.u - previous.u) * fraction,
                 v: previous.v + (current.v - previous.v) * fraction,
+                light: std::array::from_fn(|i| {
+                    previous.light[i] + (current.light[i] - previous.light[i]) * fraction
+                }),
             });
         }
         if z >= NEAR {
@@ -2779,6 +2836,7 @@ fn project(vertex: Vertex, width: usize, height: usize, zoom: f32) -> Vertex {
         ),
         u: vertex.u * inverse_depth,
         v: vertex.v * inverse_depth,
+        light: vertex.light,
     }
 }
 
@@ -2797,14 +2855,20 @@ mod muzzle_tests {
         let sky = map.sky.as_ref().unwrap();
         assert!(sky.position.1 > 20_000.0);
         assert!(sky.rotation_rate.2 > 0.07);
+        assert_eq!(sky.lights.len(), 1);
         let boulders = map
             .props
             .iter()
             .filter(|prop| {
                 prop.sky_zone == Some(sky.zone) && prop.rotation_rate.dot(prop.rotation_rate) > 0.0
             })
-            .count();
-        assert_eq!(boulders, 10);
+            .collect::<Vec<_>>();
+        assert_eq!(boulders.len(), 10);
+        assert!(
+            boulders
+                .iter()
+                .all(|prop| prop.ambient_glow == 64.0 / 255.0 && prop.scale_glow == 2.0)
+        );
         let camera = Camera {
             position: Vec3(2540.0, 161.0, -1345.0),
             yaw: -1.57,
@@ -2812,6 +2876,15 @@ mod muzzle_tests {
         };
         let mut initial = Frame::new();
         initial.draw_scene(&map, &camera, 0.0, false);
+        let mut gpu = Frame::hardware(&map);
+        gpu.draw_scene(&map, &camera, 0.0, false);
+        assert!(
+            gpu.commands.as_ref().unwrap().passes[Layer::Sky as usize]
+                .batches()
+                .any(|(_, vertices)| vertices
+                    .chunks_exact(3)
+                    .any(|triangle| triangle[0].color != triangle[1].color))
+        );
         let mut later = Frame::new();
         later.draw_scene(&map, &camera, 12.0, false);
         let changed = initial
@@ -2869,11 +2942,7 @@ mod muzzle_tests {
                 flash.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, Some(0), None, bob);
                 let Vec3(x, y, z) = art.muzzle_position(pose).unwrap() + weapon_bob(art, bob);
                 let barrel = project(
-                    Vertex {
-                        position: Vec3(y, z, x),
-                        u: 0.0,
-                        v: 0.0,
-                    },
+                    Vertex::point(Vec3(y, z, x)),
                     WIDTH,
                     HEIGHT,
                     weapon_view_zoom(kind, WIDTH, HEIGHT),
@@ -2951,19 +3020,8 @@ mod muzzle_tests {
                 zoom,
             );
             assert!(start.0 < wall.unwrap_or(target));
-            let pixel = |p, zoom| {
-                project(
-                    Vertex {
-                        position: p,
-                        u: 0.0,
-                        v: 0.0,
-                    },
-                    frame.width,
-                    frame.height,
-                    zoom,
-                )
-                .position
-            };
+            let pixel =
+                |p, zoom| project(Vertex::point(p), frame.width, frame.height, zoom).position;
             let barrel = pixel(
                 view.point(muzzle),
                 weapon_view_zoom(Weapon::Shock, frame.width, frame.height),
@@ -3007,19 +3065,8 @@ mod muzzle_tests {
             yaw: 0.0,
             pitch: 0.0,
         });
-        let on_screen = |point, zoom| {
-            project(
-                Vertex {
-                    position: point,
-                    u: 0.0,
-                    v: 0.0,
-                },
-                frame.width,
-                frame.height,
-                zoom,
-            )
-            .position
-        };
+        let on_screen =
+            |point, zoom| project(Vertex::point(point), frame.width, frame.height, zoom).position;
         let model = on_screen(
             weapon.point(muzzle),
             weapon_view_zoom(kind, frame.width, frame.height),
@@ -3055,11 +3102,7 @@ mod muzzle_tests {
                 let Vec3(x, y, z) = art.muzzle_position(pose).expect("stock weapon muzzle");
                 for (width, height) in [(800, 600), (1920, 1080), (3440, 1440)] {
                     let point = project(
-                        Vertex {
-                            position: Vec3(y, z, x),
-                            u: 0.0,
-                            v: 0.0,
-                        },
+                        Vertex::point(Vec3(y, z, x)),
                         width,
                         height,
                         weapon_view_zoom(weapon, width, height),
@@ -3144,11 +3187,7 @@ mod muzzle_tests {
                             (frame.width, frame.height) = (width, height);
                             let (_, offset) = frame.projected_muzzle(weapon, muzzle);
                             let local = project(
-                                Vertex {
-                                    position: Vec3(muzzle.1, muzzle.2, muzzle.0),
-                                    u: 0.0,
-                                    v: 0.0,
-                                },
+                                Vertex::point(Vec3(muzzle.1, muzzle.2, muzzle.0)),
                                 width,
                                 height,
                                 weapon_view_zoom(weapon, width, height),
@@ -3158,11 +3197,7 @@ mod muzzle_tests {
                                 let zoom = (0.5 * fov.to_radians()).tan().recip();
                                 let visible = view.muzzle_at(offset, 20.0, zoom);
                                 let p = project(
-                                    Vertex {
-                                        position: view.point(visible),
-                                        u: 0.0,
-                                        v: 0.0,
-                                    },
+                                    Vertex::point(view.point(visible)),
                                     width,
                                     height,
                                     zoom,

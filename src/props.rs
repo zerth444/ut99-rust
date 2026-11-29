@@ -109,6 +109,8 @@ struct Appearance {
     texture: Option<Object>,
     multiskins: [Option<Object>; 8],
     scale: f32,
+    ambient_glow: Option<u8>,
+    scale_glow: Option<f32>,
 }
 
 struct VisualProperties {
@@ -152,6 +154,8 @@ struct VisualProperties {
     scale: Option<f32>,
     location: Vec3,
     rotation: Vec3,
+    ambient_glow: Option<u8>,
+    scale_glow: Option<f32>,
 }
 
 impl VisualProperties {
@@ -197,6 +201,8 @@ impl VisualProperties {
             scale: None,
             location: Vec3::default(),
             rotation: Vec3::default(),
+            ambient_glow: None,
+            scale_glow: None,
         };
         while let Some(prop) = props.next_tag()? {
             let mut value = prop.value;
@@ -245,6 +251,8 @@ impl VisualProperties {
                 "DrawScale" => props_out.scale = Some(value.f32()?),
                 "Location" => props_out.location = Vec3::read(&mut value)?,
                 "Rotation" => props_out.rotation = read_rotation(&mut value)?,
+                "AmbientGlow" => props_out.ambient_glow = Some(value.byte()?),
+                "ScaleGlow" => props_out.scale_glow = Some(value.f32()?),
                 _ => {}
             }
         }
@@ -321,6 +329,8 @@ impl VisualProperties {
         parent.collision_radius = self.collision_radius.or(parent.collision_radius);
         parent.collision_height = self.collision_height.or(parent.collision_height);
         parent.lifetime = self.lifetime.or(parent.lifetime);
+        parent.ambient_glow = self.ambient_glow.or(parent.ambient_glow);
+        parent.scale_glow = self.scale_glow.or(parent.scale_glow);
         if let Some(value) = self.scale {
             parent.scale = value;
         }
@@ -406,6 +416,8 @@ pub struct Prop {
     pub sky_zone: Option<usize>,
     pub rotation: Vec3,
     pub rotation_rate: Vec3,
+    pub ambient_glow: f32,
+    pub scale_glow: f32,
 }
 
 pub(crate) fn actor_rotation(mut properties: Properties<'_, '_>) -> io::Result<(Vec3, Vec3)> {
@@ -1006,6 +1018,8 @@ pub fn load(
                 sky_zone: None,
                 rotation: placement.rotation,
                 rotation_rate: actor_rotation(map.properties(actor)?)?.1,
+                ambient_glow: f32::from(visual.ambient_glow.unwrap_or(0)) / 255.0,
+                scale_glow: visual.scale_glow.unwrap_or(1.0),
                 visible: true,
                 pickup_sound: cached_wave(&assets, &mut waves, visual.pickup_sound).or_else(|| {
                     cached_wave(

@@ -92,6 +92,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn mouse_radians_per_count(&self, fov: f32) -> f32 {
+        // PlayerPawn scales both mouse axes by DesiredFOV / 90, including during zoom.
+        0.0027 * (self.sensitivity as f32 / 100.0) * (fov / 90.0)
+    }
     pub fn ladder_progress(&self, mode: Mode) -> usize {
         match mode {
             Mode::Assault => self.assault_progress,
@@ -283,6 +287,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_sensitivity_tracks_sniper_magnification() {
+        let settings = Settings::parse("sensitivity=160");
+        let normal = settings.mouse_radians_per_count(90.0);
+        assert!((normal - 0.0027 * 1.6).abs() < 1.0e-7);
+        assert!((settings.mouse_radians_per_count(45.0) / normal - 0.5).abs() < 1.0e-6);
+        assert!((settings.mouse_radians_per_count(10.8) / normal - 0.12).abs() < 1.0e-6);
+    }
 
     #[test]
     fn old_ctf_progress_keeps_the_same_ranked_checkpoint() {

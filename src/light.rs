@@ -48,6 +48,9 @@ struct TriggerLight {
 }
 
 impl Light {
+    pub(crate) fn position(&self) -> Vec3 {
+        self.position
+    }
     pub(crate) fn reaches(&self, point: Vec3) -> bool {
         let offset = self.position - point;
         offset.dot(offset) < self.radius * self.radius
@@ -167,7 +170,16 @@ pub fn actor_lighting<'a>(
     normal: Vec3,
     time: f32,
 ) -> [f32; 3] {
-    let mut color = [0.22_f32; 3];
+    actor_lighting_with_ambient(lights, position, normal, time, [0.22; 3])
+}
+
+pub(crate) fn actor_lighting_with_ambient<'a>(
+    lights: impl IntoIterator<Item = &'a Light>,
+    position: Vec3,
+    normal: Vec3,
+    time: f32,
+    mut color: [f32; 3],
+) -> [f32; 3] {
     for light in lights {
         let offset = light.position - position;
         let distance = offset.dot(offset).sqrt();

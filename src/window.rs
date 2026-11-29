@@ -757,8 +757,8 @@ unsafe fn message_loop(
                     } else {
                         (0, 0)
                     };
-                    let sensitivity = 0.0027 * settings.sensitivity as f32 / 100.0
-                        * if game.fighters[0].zoomed() { 0.43 } else { 1.0 };
+                    let fov = game.fighters[0].field_of_view(settings.field_of_view as f32);
+                    let sensitivity = settings.mouse_radians_per_count(fov);
                     let pitch_sign = if settings.invert_mouse { 1.0 } else { -1.0 };
                     let command = deathmatch::Command {
                         movement: [axis(forward, back), axis(right, left)],
@@ -966,9 +966,7 @@ unsafe fn message_loop(
             } else if controls {
                 if mouse.captured {
                     let (x, y) = mouse.motion(raw);
-                    let sensitivity =
-                        0.0027 * (settings.sensitivity as f32 / 100.0) * game.field_of_view()
-                            / 90.0;
+                    let sensitivity = settings.mouse_radians_per_count(game.field_of_view());
                     camera.yaw += x as f32 * sensitivity;
                     camera.pitch +=
                         y as f32 * sensitivity * if settings.invert_mouse { 1.0 } else { -1.0 };
