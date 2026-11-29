@@ -1174,13 +1174,16 @@ pub fn load(
                 });
             }
         }
-        let first_person_mesh = if weapon == Weapon::Translocator {
+        let first_person_mesh = match weapon {
+            // Enforcer.SetHand selects AutoMR for the standard right hand.
+            Weapon::Enforcer => find_export(&assets, "botpack", "AutoMR", "LodMesh")
+                .or_else(|| find_export(&assets, "botpack", "AutoMR", "Mesh"))
+                .or(visual.player_mesh),
             // Translocator.SetHand reverses the standard right-handed setting.
-            find_export(&assets, "botpack", "Transloc", "LodMesh")
+            Weapon::Translocator => find_export(&assets, "botpack", "Transloc", "LodMesh")
                 .or_else(|| find_export(&assets, "botpack", "Transloc", "Mesh"))
-                .or(visual.player_mesh)
-        } else {
-            visual.player_mesh
+                .or(visual.player_mesh),
+            _ => visual.player_mesh,
         };
         if let Some(object) = first_person_mesh {
             let mesh = meshes.entry(object).or_insert_with(|| {
@@ -1205,16 +1208,19 @@ pub fn load(
                     Weapon::Translocator => &[226, 308, 309, 310, 316, 321],
                     Weapon::Enforcer => &[369, 370, 374, 375, 376],
                 };
-                if weapon == Weapon::Enforcer && package.name(export.name).ok() == Some("AutoML") {
+                if weapon == Weapon::Enforcer
+                    && matches!(package.name(export.name).ok(), Some("AutoML" | "AutoMR"))
+                {
                     // Opposite corners of the front barrel opening in the GOTY view mesh.
-                    weapon_assets.muzzle_triangle = mesh
-                        .triangles
-                        .iter()
-                        .position(|triangle| triangle.vertices == [76, 84, 85]);
-                    weapon_assets.case_triangle = mesh
-                        .triangles
-                        .iter()
-                        .position(|triangle| triangle.vertices == [125, 30, 150]);
+                    let edge = |a, other, b| {
+                        mesh.triangles.iter().enumerate().find_map(|(index, tri)| {
+                            let slot = |vertex| tri.vertices.iter().position(|&id| id == vertex);
+                            slot(other)?;
+                            Some((index, [slot(a)?, slot(b)?]))
+                        })
+                    };
+                    weapon_assets.muzzle_triangle = edge(76, 84, 85);
+                    weapon_assets.case_triangle = edge(125, 30, 150);
                 }
                 let rest = mesh.sequence(&["Still", "Idle"]).map_or(0, |seq| seq.start);
                 let transform =

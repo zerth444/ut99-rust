@@ -866,8 +866,9 @@ unsafe fn message_loop(
                         blend,
                         scoreboard,
                     );
-                    if let Some(index) = briefing_page {
+                    let speech_bottom = if let Some(index) = briefing_page {
                         hud.draw_assault_briefing(&mut frame, map, index);
+                        0
                     } else {
                         let result_help = if ladder_error {
                             "Next map unavailable    Enter to retry"
@@ -898,8 +899,8 @@ unsafe fn message_loop(
                             scoreboard,
                             mouse.captured,
                             result_help,
-                        );
-                    }
+                        )
+                    };
                     if settings.show_fps
                         && briefing_page.is_none()
                         && !scoreboard
@@ -907,7 +908,14 @@ unsafe fn message_loop(
                         && game.fighters[0].fell_at.is_none()
                     {
                         let label = stats.label(window, size, presenter.software);
-                        hud.text(&mut frame, 12, 8, 0.8, &label, [0.72, 0.95, 0.78]);
+                        hud.text(
+                            &mut frame,
+                            12,
+                            speech_bottom + 8,
+                            0.8,
+                            &label,
+                            [0.72, 0.95, 0.78],
+                        );
                     }
                     console.draw(&mut frame, &hud);
                     if presenter

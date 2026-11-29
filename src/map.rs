@@ -101,6 +101,7 @@ pub struct Map {
     pub(crate) reach_links: Vec<ReachLink>,
     pub(crate) lift_exits: Vec<LiftExit>,
     pub collision: Collision,
+    zone_names: Vec<Option<String>>,
     pub sky_origin: Option<Vec3>,
     pub ambient: Vec<crate::sound::Emitter>,
     pub music: Option<crate::music::Track>,
@@ -128,6 +129,12 @@ pub struct Map {
 }
 
 impl Map {
+    pub(crate) fn location_name(&self, point: Vec3) -> Option<&str> {
+        self.zone_names
+            .get(self.collision.regions.zone_index(point)?)?
+            .as_deref()
+    }
+
     pub(crate) fn is_facing_worlds(&self) -> bool {
         self.title.eq_ignore_ascii_case("Facing Worlds")
     }
@@ -238,6 +245,22 @@ impl Map {
         } else {
             zones
         };
+        let zone_names = zone_actors
+            .iter()
+            .map(|&reference| {
+                let index = usize::try_from(reference).ok()?.checked_sub(1)?;
+                let mut properties = package.properties(package.exports.get(index)?).ok()?;
+                while let Ok(Some((name, mut value))) = properties.next() {
+                    if name.eq_ignore_ascii_case("ZoneName") {
+                        return value
+                            .string(package.version)
+                            .ok()
+                            .filter(|name| !name.trim().is_empty());
+                    }
+                }
+                None
+            })
+            .collect();
         collision.profile = player;
         let teleporters = crate::teleport::load(package, &actors)?;
         let mut starts = Vec::new();
@@ -441,6 +464,7 @@ impl Map {
             reach_links,
             lift_exits,
             collision,
+            zone_names,
             sky_origin,
             ambient,
             music,

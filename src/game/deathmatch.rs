@@ -1913,6 +1913,18 @@ impl Match {
             .map(|(text, _)| text)
     }
 
+    pub(crate) fn speech_age(&self) -> f32 {
+        self.radio.age(self.time)
+    }
+
+    pub(crate) fn speech_location(&self) -> Option<&str> {
+        self.radio.caption(self.time)?.location.as_deref()
+    }
+
+    pub(crate) fn recent_frags(&self) -> impl Iterator<Item = &str> + Clone {
+        self.radio.recent_frags(self.time)
+    }
+
     fn announce(&mut self, map: &Map, index: usize, text: &'static str, sounds: &mut SoundEvents) {
         self.announcement = Some((text, self.time + 2.0));
         if let Some(wave) = &map.match_announcer[index] {
@@ -4954,6 +4966,7 @@ impl Match {
                 .filter(|&(_, at)| self.time - at <= ENVIRONMENT_CREDIT_WINDOW)
                 .map(|(owner, _)| owner)
         });
+        self.report_frag(hit.victim, owner);
         if self.mode().team_based() {
             self.report_teammate_down(map, hit.victim);
         }
@@ -6655,7 +6668,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the reference-client game and map"]
-    fn facing_worlds_draws_the_local_shock_beam() {
+    fn facing_worlds_draws_shock_beam_and_locates_bot_radio() {
         let path = std::path::Path::new("local/reference-client/Maps/CTF-Face.unr");
         let bytes = std::fs::read(path).unwrap();
         let map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
@@ -6664,7 +6677,7 @@ mod tests {
             0,
             Rules {
                 mode: Mode::CaptureTheFlag,
-                bots: 0,
+                bots: 1,
                 ..Rules::default()
             },
         );
@@ -6695,6 +6708,22 @@ mod tests {
         let mut without_beam = crate::render::Frame::new();
         without_beam.draw_deathmatch(&map, &camera, &game, 95.0, 1.0, false);
         assert_ne!(with_beam.pixels, without_beam.pixels);
+
+        let asteroid = map
+            .starts
+            .iter()
+            .map(|start| start.position)
+            .chain([game.fighters[0].walker.position])
+            .find(|&point| map.location_name(point) == Some("Asteroid"))
+            .expect("stock Facing Worlds asteroid zone");
+        game.fighters[1].team = game.fighters[0].team;
+        game.fighters[1].walker.position = asteroid;
+        game.report_frag(1, Some(1));
+        game.say(&map, 1, radio::Call::Team(13, 15.0));
+        game.radio.update(game.time, &mut sounds);
+        game.time += 0.16;
+        assert_eq!(game.speech_location(), Some("Asteroid"));
+        assert_eq!(game.recent_frags().count(), 1);
     }
 
     fn arena() -> Map {
@@ -6849,7 +6878,18 @@ mod tests {
 
         let hud = crate::hud::Hud::new();
         let mut frame = crate::render::Frame::new();
-        hud.draw_deathmatch(&mut frame, &game, &map, false, true, "");
+        let entering = hud.draw_deathmatch(&mut frame, &game, &map, false, true, "");
+        let first_frame = frame.pixels.clone();
+        game.time += 0.15;
+        frame.pixels.fill(0);
+        assert_eq!(
+            hud.draw_deathmatch(&mut frame, &game, &map, false, true, ""),
+            entering
+        );
+        assert_ne!(
+            frame.pixels, first_frame,
+            "the speaker portrait should slide in"
+        );
         let speaking = frame.pixels.clone();
         game.time += 4.0;
         frame.pixels.fill(0);

@@ -225,6 +225,13 @@ impl Regions {
     }
 
     pub fn at(&self, position: Vec3) -> Zone {
+        self.zone_index(position)
+            .and_then(|zone| self.zones.get(zone))
+            .copied()
+            .unwrap_or(self.level)
+    }
+
+    pub(crate) fn zone_index(&self, position: Vec3) -> Option<usize> {
         let mut index = 0;
         for _ in 0..self.nodes.len() {
             let Some(node) = self.nodes.get(index) else {
@@ -234,14 +241,10 @@ impl Regions {
             if let Ok(child) = usize::try_from(node.children[side]) {
                 index = child;
             } else {
-                return usize::try_from(node.zones[side])
-                    .ok()
-                    .and_then(|zone| self.zones.get(zone))
-                    .copied()
-                    .unwrap_or(self.level);
+                return usize::try_from(node.zones[side]).ok();
             }
         }
-        self.level
+        None
     }
 }
 

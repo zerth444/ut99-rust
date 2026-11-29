@@ -162,9 +162,9 @@ pub struct WeaponAssets {
     pub down_motion: Motion,
     pub select_sound: Option<Arc<Wave>>,
     pub flash: Option<Flash>,
-    pub muzzle_triangle: Option<usize>,
+    pub muzzle_triangle: Option<(usize, [usize; 2])>,
     pub muzzle_faces: &'static [usize],
-    pub case_triangle: Option<usize>,
+    pub case_triangle: Option<(usize, [usize; 2])>,
     pub fire: Option<Arc<Wave>>,
     pub alternate: Option<Arc<Wave>>,
     pub shock: Option<shock::Assets>,
@@ -337,8 +337,8 @@ impl WeaponAssets {
 }
 
 impl Pose<'_> {
-    fn edge_center(self, triangle: usize) -> Option<Vec3> {
-        self.triangle_point(triangle, |[a, _, c]| (a + c) * 0.5)
+    fn edge_center(self, (triangle, [a, b]): (usize, [usize; 2])) -> Option<Vec3> {
+        self.triangle_point(triangle, |vertices| (vertices[a] + vertices[b]) * 0.5)
     }
 
     fn triangle_point(self, triangle: usize, point: impl Fn([Vec3; 3]) -> Vec3) -> Option<Vec3> {
@@ -3436,7 +3436,7 @@ mod tests {
         };
         let normal = barrel(&model.primary_motion, 0.0);
         let sideways = barrel(&model.alternate_motion, 0.0);
-        assert!(sideways.1 > normal.1 + 30.0 && sideways.2 < normal.2 - 30.0);
+        assert!(sideways.1 < normal.1 - 30.0 && sideways.2 < normal.2 - 30.0);
         let recoiled = barrel(&model.alternate_motion, 1.0);
         let between = barrel(&model.alternate_motion, 0.5);
         assert!((recoiled - sideways).dot(recoiled - sideways) > 1.0);

@@ -20,7 +20,8 @@ pub(super) enum Call {
 #[derive(Default)]
 pub(super) struct Radio {
     queue: VecDeque<(Message, bool, f32)>,
-    active: Option<(Message, f32)>,
+    active: Option<Playing>,
+    frags: VecDeque<(f32, String)>,
     last: HashMap<(usize, usize), f32>,
     next_scan: f32,
 }
@@ -28,7 +29,14 @@ pub(super) struct Radio {
 pub(super) struct Message {
     pub speaker: usize,
     pub text: String,
+    pub location: Option<String>,
     wave: Option<Arc<Wave>>,
+}
+
+struct Playing {
+    message: Message,
+    started: f32,
+    expires: f32,
 }
 
 impl Radio {
@@ -64,7 +72,7 @@ impl Radio {
     }
 
     pub(super) fn update(&mut self, time: f32, sounds: &mut SoundEvents) {
-        if self.active.as_ref().is_some_and(|(_, until)| *until > time) {
+        if self.active.as_ref().is_some_and(|clip| clip.expires > time) {
             return;
         }
         self.active = std::iter::from_fn(|| self.queue.pop_front())
@@ -77,17 +85,45 @@ impl Radio {
                 if let Some(wave) = &message.wave {
                     sounds.radio(wave.clone());
                 }
-                (message, time + duration)
+                Playing {
+                    message,
+                    started: time,
+                    expires: time + duration,
+                }
             });
     }
 
     pub(super) fn caption(&self, time: f32) -> Option<&Message> {
-        let (message, until) = self.active.as_ref()?;
-        (time < *until).then_some(message)
+        let clip = self.active.as_ref()?;
+        (time < clip.expires).then_some(&clip.message)
+    }
+
+    pub(super) fn age(&self, time: f32) -> f32 {
+        self.active.as_ref().map_or(0.0, |clip| time - clip.started)
+    }
+
+    pub(super) fn recent_frags(&self, time: f32) -> impl Iterator<Item = &str> + Clone {
+        self.frags
+            .iter()
+            .filter(move |(expires, _)| *expires > time)
+            .map(|(_, text)| text.as_str())
     }
 }
 
 impl Match {
+    pub(super) fn report_frag(&mut self, victim: usize, owner: Option<usize>) {
+        let name = self.fighter_label(victim);
+        let message = match owner {
+            Some(id) if id == victim => format!("{name} took themselves out"),
+            Some(id) => format!("{} fragged {name}", self.fighter_label(id)),
+            None => format!("{name} died"),
+        };
+        if self.radio.frags.len() == 3 {
+            self.radio.frags.pop_front();
+        }
+        self.radio.frags.push_back((self.time + 5.0, message));
+    }
+
     pub(super) fn say(&mut self, map: &Map, speaker: usize, call: Call) {
         let fighter = &self.fighters[speaker];
         if speaker == 0 {
@@ -124,6 +160,9 @@ impl Match {
                 Message {
                     speaker,
                     text: line.text.clone(),
+                    location: map
+                        .location_name(fighter.walker.position)
+                        .map(str::to_owned),
                     wave: Some(line.wave.clone()),
                 },
                 priority,
@@ -142,6 +181,7 @@ impl Match {
         let message = Message {
             speaker,
             text: "Flag captured".into(),
+            location: None,
             wave,
         };
         self.radio

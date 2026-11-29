@@ -201,6 +201,11 @@ pub enum MuzzleEffect {
 }
 
 pub enum Visual<'a> {
+    Beam {
+        start: Vec3,
+        end: Vec3,
+        glow: f32,
+    },
     Sprite {
         position: Vec3,
         image: &'a TextureImage,
@@ -556,9 +561,10 @@ impl Shots {
         self.rings
             .retain(|ring| now - ring.born < ring.impact.lifetime(assets));
         self.beams.retain(|beam| {
-            assets.beam.as_ref().is_some_and(|art| {
-                now - beam.born < art.lifetime + (beam.count().saturating_sub(1)) as f32 * 0.05
-            })
+            assets
+                .beam
+                .as_ref()
+                .is_some_and(|art| now - beam.born < art.lifetime)
         });
         let mut blasts = Vec::new();
         let mut index = 0;
@@ -632,6 +638,10 @@ impl Shots {
         }
         if let Some(art) = &assets.beam {
             for beam in &self.beams {
+                let age = now - beam.born;
+                if !(0.0..art.lifetime).contains(&age) {
+                    continue;
+                }
                 let start = if beam.owner == 0 {
                     local_muzzle(beam.start, MuzzleEffect::Beam { end: beam.end })
                 } else {
@@ -642,24 +652,21 @@ impl Shots {
                 if length < 0.01 {
                     continue;
                 }
+                let glow = 1.0 - age / art.lifetime;
+                draw(Visual::Beam {
+                    start,
+                    end: beam.end,
+                    glow,
+                });
                 let forward = delta * length.recip();
                 let (right, up) = axes(forward);
-                let count = if beam.owner == 0 {
-                    beam.count().max(1)
-                } else {
-                    beam.count()
-                };
+                let count = beam.count();
+                let (sin, cos) = (age * (1_000_000.0 / 65_536.0) * std::f32::consts::TAU).sin_cos();
                 for index in 0..count {
-                    let age = now - beam.born - index as f32 * 0.05;
-                    if !(0.0..art.lifetime).contains(&age) {
-                        continue;
-                    }
                     let center = start + delta * (index as f32 / count as f32);
-                    let (sin, cos) =
-                        (age * (1_000_000.0 / 65_536.0) * std::f32::consts::TAU).sin_cos();
                     let remaining = length * (1.0 - index as f32 / count as f32);
                     for &Vec3(x, y, z) in &art.points {
-                        if beam.owner == 0 && x >= remaining {
+                        if x < 0.0 || x >= remaining {
                             continue;
                         }
                         draw(Visual::Sprite {
@@ -669,7 +676,7 @@ impl Shots {
                                 + up * (y * sin + z * cos),
                             image: art.texture.image(age),
                             scale: art.scale,
-                            glow: 1.0 - age / art.lifetime,
+                            glow: 0.23 * glow,
                         });
                     }
                 }
@@ -798,6 +805,36 @@ mod tests {
         assert!(art.bolt.is_some());
         let beam = art.beam.as_ref().expect("ShockBeam particle art");
         assert!(!beam.points.is_empty());
+        let start = Vec3(20.0, -18.0, -12.0);
+        let end = Vec3(1800.0, 0.0, 0.0);
+        let mut visual_test = Shots::default();
+        for owner in [0, 1] {
+            visual_test.beams.clear();
+            visual_test.beams.push(Beam {
+                owner,
+                start,
+                end,
+                born: 0.0,
+            });
+            let mut segments = Vec::new();
+            visual_test.visuals(
+                art,
+                0.0,
+                |position, _| position,
+                |visual| {
+                    if let Visual::Beam { start, end, .. } = visual {
+                        segments.push((start.0, end.0));
+                    }
+                },
+            );
+            assert_eq!(segments, [(20.0, 1800.0)]);
+            visual_test.visuals(
+                art,
+                beam.lifetime,
+                |position, _| position,
+                |_| panic!("the beam should have faded at its authored lifetime"),
+            );
+        }
         assert!(art.hit_sound.is_some() && art.combo_sound.is_some());
         let blast = art.blast.as_ref().expect("ShockExplo sprite");
         assert!(blast.sound.is_some());

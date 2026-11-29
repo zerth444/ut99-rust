@@ -1110,52 +1110,12 @@ impl Frame {
             yaw: 0.0,
             pitch: 0.0,
         };
-        if let Some(index) = flash_index
-            && let Some(flash) = &weapon.flash
+        let muzzle_flash = flash_index.zip(weapon.flash.as_ref());
+        let view = View::camera(&view);
+        if kind != Weapon::Enforcer
+            && let Some((index, flash)) = muzzle_flash
         {
-            let texture = &flash.textures[index % flash.textures.len()];
-            let (w, h) = texture.size();
-            let scale = flash.scale * self.width as f32 / 640.0;
-            let [x, y] = weapon.muzzle_position(pose).map_or_else(
-                || {
-                    [
-                        (0.5 + flash.x) * self.width as f32,
-                        (0.5 + flash.y) * self.height as f32,
-                    ]
-                },
-                |position| {
-                    let muzzle = project(
-                        Vertex {
-                            position: View::camera(&view).point(position),
-                            u: 0.0,
-                            v: 0.0,
-                        },
-                        self.width,
-                        self.height,
-                        self.zoom,
-                    )
-                    .position;
-                    [muzzle.0, muzzle.1]
-                },
-            );
-            let offset = if flash.half_offset > 0.0 {
-                [flash.half_offset; 2]
-            } else {
-                [w * 0.5, h * 0.5]
-            };
-            self.blit_tile(
-                texture.image(0.0),
-                [
-                    (x - offset[0] * scale).round() as i32,
-                    (y - offset[1] * scale).round() as i32,
-                    (w * scale).round() as i32,
-                    (h * scale).round() as i32,
-                ],
-                [0.0, 0.0, w, h],
-                [1.0; 3],
-                Mode::Screen,
-                None,
-            );
+            self.draw_muzzle_flash(&view, weapon.muzzle_position(pose), flash, index, false);
         }
         self.depth.fill(0.0);
         self.layer(Layer::Weapon);
@@ -1170,7 +1130,7 @@ impl Frame {
         };
         self.draw_model_faces(
             pose.current,
-            &View::camera(&view),
+            &view,
             time,
             false,
             Some(pose),
@@ -1182,7 +1142,79 @@ impl Frame {
             Some(&lighting),
             None,
         );
+        if kind == Weapon::Enforcer
+            && let Some((index, flash)) = muzzle_flash
+        {
+            self.draw_muzzle_flash(&view, weapon.muzzle_position(pose), flash, index, true);
+        }
         self.zoom = 1.0;
+    }
+
+    fn draw_muzzle_flash(
+        &mut self,
+        view: &View,
+        muzzle: Option<Vec3>,
+        flash: &crate::game::Flash,
+        index: usize,
+        weapon_depth: bool,
+    ) {
+        let texture = &flash.textures[index % flash.textures.len()];
+        let (w, h) = texture.size();
+        let scale = flash.scale * self.width as f32 / 640.0;
+        let (Vec3(x, y, _), depth) = muzzle.map_or_else(
+            || {
+                (
+                    Vec3(
+                        (0.5 + flash.x) * self.width as f32,
+                        (0.5 + flash.y) * self.height as f32,
+                        0.0,
+                    ),
+                    None,
+                )
+            },
+            |position| {
+                let position = view.point(position);
+                let muzzle = project(
+                    Vertex {
+                        position,
+                        u: 0.0,
+                        v: 0.0,
+                    },
+                    self.width,
+                    self.height,
+                    self.zoom,
+                )
+                .position;
+                // Let the luminous center clear the front lip while the pistol still
+                // occludes flash pixels behind parts of the animated model.
+                (
+                    muzzle,
+                    weapon_depth.then(|| (position.2 - 1.0).max(NEAR).recip()),
+                )
+            },
+        );
+        let offset = if flash.half_offset > 0.0 {
+            [flash.half_offset; 2]
+        } else {
+            [w * 0.5, h * 0.5]
+        };
+        self.blit_tile(
+            texture.image(0.0),
+            [
+                (x - offset[0] * scale).round() as i32,
+                (y - offset[1] * scale).round() as i32,
+                (w * scale).round() as i32,
+                (h * scale).round() as i32,
+            ],
+            [0.0, 0.0, w, h],
+            [1.0; 3],
+            if depth.is_some() {
+                Mode::ScreenDepth
+            } else {
+                Mode::Screen
+            },
+            depth,
+        );
     }
 
     pub fn draw_practice(
@@ -1364,6 +1396,12 @@ impl Frame {
     ) {
         if let Some(assets) = shock::assets(map) {
             shots.visuals(assets, time, attach, |visual| match visual {
+                Visual::Beam { start, end, glow } => {
+                    if let Some((a, b)) = self.project_segment(view.point(start), view.point(end)) {
+                        self.draw_light_line(a, b, 4.0, pack([114.0, 32.0, 203.0], glow * glow));
+                        self.draw_light_line(a, b, 1.45, pack([224.0, 165.0, 255.0], glow));
+                    }
+                }
                 Visual::Sprite {
                     position,
                     image,
@@ -1862,17 +1900,32 @@ impl Frame {
     }
 
     fn effect(&mut self, camera: &Camera, effect: crate::game::Effect) {
-        let forward = camera.look_direction();
-        let right = camera.right();
-        let up = forward.cross(right);
-        let view = |p| {
-            let offset: Vec3 = p - camera.position;
-            Vec3(offset.dot(right), offset.dot(up), offset.dot(forward))
-        };
-        let mut a = view(effect.origin);
-        let mut b = view(effect.end);
-        if a.2 < NEAR && b.2 < NEAR {
+        let view = View::camera(camera);
+        let Some((a, b)) = self.project_segment(view.point(effect.origin), view.point(effect.end))
+        else {
             return;
+        };
+        if let Some(commands) = &mut self.commands {
+            effect_geometry(commands, (self.width, self.height), a, b, effect.color, 1.0);
+            return;
+        }
+        let delta = b - a;
+        let length = delta.0.abs().max(delta.1.abs());
+        if length < 1.0 {
+            let radius = (b.2 * 960.0).clamp(3.0, 13.0) as i32;
+            self.spark(b.0 as i32, b.1 as i32, radius, effect.color, b.2);
+        } else {
+            let steps = length.ceil().min(1700.0) as i32;
+            for step in 0..=steps {
+                let point = a + delta * (step as f32 / steps as f32);
+                self.spark(point.0 as i32, point.1 as i32, 1, effect.color, point.2);
+            }
+        }
+    }
+
+    fn project_segment(&self, mut a: Vec3, mut b: Vec3) -> Option<(Vec3, Vec3)> {
+        if a.2 < NEAR && b.2 < NEAR {
+            return None;
         }
         if a.2 < NEAR {
             a = a + (b - a) * ((NEAR - a.2) / (b.2 - a.2));
@@ -1893,22 +1946,33 @@ impl Frame {
             )
             .position
         };
-        let a = to_screen(a);
-        let b = to_screen(b);
+        Some((to_screen(a), to_screen(b)))
+    }
+
+    fn draw_light_line(&mut self, a: Vec3, b: Vec3, width: f32, color: u32) {
         if let Some(commands) = &mut self.commands {
-            effect_geometry(commands, dimensions, a, b, effect.color);
+            effect_geometry(commands, (self.width, self.height), a, b, color, width);
             return;
         }
         let delta = b - a;
-        let length = delta.0.abs().max(delta.1.abs());
-        if length < 1.0 {
-            let radius = (b.2 * 960.0).clamp(3.0, 13.0) as i32;
-            self.spark(b.0 as i32, b.1 as i32, radius, effect.color, b.2);
-        } else {
-            let steps = length.ceil().min(1700.0) as i32;
-            for step in 0..=steps {
-                let point = a + delta * (step as f32 / steps as f32);
-                self.spark(point.0 as i32, point.1 as i32, 1, effect.color, point.2);
+        let length_squared = delta.0 * delta.0 + delta.1 * delta.1;
+        let radius = width * (self.height as f32 / HEIGHT as f32).max(1.0);
+        let left = ((a.0.min(b.0) - radius).floor() as i32).max(0);
+        let right = ((a.0.max(b.0) + radius).ceil() as i32).min(self.width as i32);
+        let top = ((a.1.min(b.1) - radius).floor() as i32).max(0);
+        let bottom = ((a.1.max(b.1) + radius).ceil() as i32).min(self.height as i32);
+        for y in top..bottom {
+            for x in left..right {
+                let dx = x as f32 + 0.5 - a.0;
+                let dy = y as f32 + 0.5 - a.1;
+                let fraction =
+                    ((dx * delta.0 + dy * delta.1) / length_squared.max(0.01)).clamp(0.0, 1.0);
+                let index = y as usize * self.width + x as usize;
+                if (dx - fraction * delta.0).hypot(dy - fraction * delta.1) <= radius
+                    && a.2 + fraction * delta.2 > self.depth[index]
+                {
+                    self.pixels[index] = blend_light(color, self.pixels[index]);
+                }
             }
         }
     }
@@ -2534,7 +2598,14 @@ fn quad(
     commands.push(Material { texture, mode }, &[a, b, c, a, c, d]);
 }
 
-fn effect_geometry(commands: &mut DrawList, (w, h): (usize, usize), a: Vec3, b: Vec3, color: u32) {
+fn effect_geometry(
+    commands: &mut DrawList,
+    (w, h): (usize, usize),
+    a: Vec3,
+    b: Vec3,
+    color: u32,
+    width: f32,
+) {
     let delta = b - a;
     let length = delta.0.hypot(delta.1);
     let color = [
@@ -2553,7 +2624,7 @@ fn effect_geometry(commands: &mut DrawList, (w, h): (usize, usize), a: Vec3, b: 
             b + Vec3(0.0, size, 0.0),
         ]
     } else {
-        let cross = Vec3(-delta.1, delta.0, 0.0) * (pixel_scale.max(1.0) / length);
+        let cross = Vec3(-delta.1, delta.0, 0.0) * (width * pixel_scale.max(1.0) / length);
         [a - cross, a + cross, b + cross, b - cross]
     };
     let [a, b, c, d] = corners.map(|p| GpuVertex {
@@ -2592,6 +2663,64 @@ mod muzzle_tests {
     use super::*;
     use crate::game::deathmatch::{Match, Mode, Rules};
     use crate::package::Package;
+
+    #[test]
+    #[ignore = "requires the installed GOTY Enforcer and its flash textures"]
+    fn enforcer_muzzle_flash_is_visible_at_the_animated_barrel() {
+        let path = Path::new("local/goty/Maps/DM-Deck16][.unr");
+        let data = std::fs::read(path).unwrap();
+        let map = Map::load(&Package::read(&data).unwrap(), Some(path)).unwrap();
+        let camera = Camera {
+            position: map.starts[0].position,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let kind = Weapon::Enforcer;
+        let art = &map.arsenal[&kind];
+        let bob = Vec3(0.0, 3.0, -3.0);
+        for (alternate, motion) in [(false, &art.primary_motion), (true, &art.alternate_motion)] {
+            for fraction in [0.0, 0.5, 1.0] {
+                let pose = motion.sample(fraction / motion.rate).unwrap();
+                let mut unlit = Frame::new();
+                unlit.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, None, None, bob);
+                let mut flash = Frame::new();
+                flash.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, Some(0), None, bob);
+                let Vec3(x, y, z) = art.muzzle_position(pose).unwrap() + weapon_bob(art, bob);
+                let barrel = project(
+                    Vertex {
+                        position: Vec3(y, z, x),
+                        u: 0.0,
+                        v: 0.0,
+                    },
+                    WIDTH,
+                    HEIGHT,
+                    weapon_view_zoom(kind, WIDTH, HEIGHT),
+                )
+                .position;
+                let x = barrel.0.round() as usize;
+                let y = barrel.1.round() as usize;
+                assert!(
+                    (y.saturating_sub(24)..=y + 4).any(|py| {
+                        (x.saturating_sub(24)..=x + 4).any(|px| {
+                            let pixel = py * WIDTH + px;
+                            flash.pixels[pixel] != unlit.pixels[pixel]
+                        })
+                    }),
+                    "flash hidden at barrel {barrel:?}, alternate={alternate} frame={fraction}"
+                );
+                let mut hardware = Frame::hardware(&map);
+                hardware.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, Some(0), None, bob);
+                assert!(
+                    hardware.commands.as_ref().unwrap().passes[Layer::Weapon as usize]
+                        .batches()
+                        .any(
+                            |(material, vertices)| material.mode == super::Mode::ScreenDepth
+                                && vertices.len() == 6
+                        )
+                );
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires the reference-client map"]

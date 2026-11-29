@@ -46,7 +46,7 @@ impl Hud {
         scoreboard: bool,
         captured: bool,
         result_help: &str,
-    ) {
+    ) -> i32 {
         frame.begin_ui(false);
         let scale = (game.hud_scale * frame.width as f32 / 1280.0).clamp(0.55, 1.6);
         if scoreboard || game.finished {
@@ -58,9 +58,9 @@ impl Hud {
             {
                 self.draw_tutorial_subtitle(frame, &subtitle, scale);
             }
-            return;
+            return 0;
         }
-        self.draw_speech(frame, game, map, scale);
+        let speech_bottom = self.draw_speech(frame, game, map, scale);
         let has_art = map.hud.ready();
         let has_guidance_art = map
             .arsenal
@@ -334,53 +334,66 @@ impl Hud {
                 white,
             );
         }
+        speech_bottom
     }
 
-    fn draw_speech(&self, frame: &mut Frame, game: &Match, map: &Map, scale: f32) {
+    fn draw_speech(&self, frame: &mut Frame, game: &Match, map: &Map, scale: f32) -> i32 {
         let Some((name, text, team, portrait)) = game.speech(map) else {
-            return;
+            return 0;
         };
         let px = |size: f32| (size * scale).round() as i32;
-        let x = px(14.0);
-        let y = px(32.0);
-        let width = px(340.0).min(frame.width as i32 - 2 * x);
-        let inset = px(9.0);
-        let portrait_size = px(44.0);
-        let portrait_width = if portrait.is_some() {
-            portrait_size + inset
-        } else {
-            0
+        let inset = px(5.0);
+        let portrait_size = px(68.0);
+        let portrait_width = portrait.map_or(0, |_| portrait_size + 2 * inset);
+        let slide = (portrait_width - (game.speech_age() * 600.0) as i32).max(0);
+        let text_x = portrait_width - slide + inset;
+        let width = px(980.0).min(frame.width as i32 * 2 / 3);
+        let text_width = width - portrait_width - 2 * inset;
+        let speaker = match game.speech_location() {
+            Some(zone) => format!("{name} ({zone})"),
+            None => name,
         };
-        let text_x = x + inset + portrait_width;
-        let lines = self.wrap_lines(text, width - 2 * inset - portrait_width, scale);
-        let height = px(25.0 + 16.0 * lines.len() as f32).max(portrait_size + 2 * inset);
+        let label = if text.is_empty() {
+            speaker
+        } else {
+            format!("{speaker}: {text}")
+        };
+        let lines = self.wrap_lines(&label, text_width, scale);
+        let lines = &lines[..lines.len().min(4)];
+        let line_height = px(17.0);
+        let max_frags = 4_usize.saturating_sub(lines.len());
+        let height = portrait_width.max(2 * inset + 4 * line_height);
         let accent = match team {
             Some(0) => [1.0, 0.44, 0.40],
             Some(1) => [0.50, 0.72, 1.0],
             _ => [0.82, 0.88, 0.92],
         };
-        frame.shade([x, y, width, height], [0.025, 0.040, 0.052], 0.92);
-        frame.solid([x, y, px(2.0).max(1), height], accent);
+        let background = accent.map(|channel| channel * 0.16);
+        frame.shade([-slide, 0, width, height], background, 0.68);
+        frame.shade([-slide, height - 1, width, 1], accent, 0.65);
         if let Some(portrait) = portrait {
             let (w, h) = portrait.size();
             frame.tile(
                 portrait.image(0.0),
-                [x + inset, y + inset, portrait_size, portrait_size],
+                [inset - slide, inset, portrait_size, portrait_size],
                 [0.0, 0.0, w, h],
                 [1.0; 3],
             );
         }
-        self.text(frame, text_x, y + px(7.0), scale, &name, accent);
-        for (index, line) in lines.iter().enumerate() {
-            self.text(
-                frame,
-                text_x,
-                y + px(24.0 + index as f32 * 16.0),
-                scale,
-                line,
-                [0.94, 0.97, 1.0],
-            );
+        let mut y = inset;
+        let frags = game.recent_frags();
+        let skip = frags.clone().count().saturating_sub(max_frags);
+        for frag in frags.skip(skip) {
+            if let Some(first_line) = self.wrap_lines(frag, text_width, scale).first() {
+                self.text(frame, text_x, y, scale, first_line, [1.0, 0.59, 0.51]);
+                y += line_height;
+            }
         }
+        for line in lines {
+            self.text(frame, text_x, y, scale, line, [0.94, 0.97, 1.0]);
+            y += line_height;
+        }
+        height
     }
 
     pub fn draw(
