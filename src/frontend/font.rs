@@ -28,14 +28,14 @@ impl MenuFont {
         FONT_SIZES.map(|size| Self::load(&package, &format!("Tahoma{size}")).ok())
     }
 
-    fn load(package: &Package<'_>, name: &str) -> io::Result<Self> {
+    pub(crate) fn load(package: &Package<'_>, name: &str) -> io::Result<Self> {
         let font = package
             .exports
             .iter()
             .find(|font| {
                 package.names[font.name] == name && package.object_name(font.class) == Some("Font")
             })
-            .ok_or_else(|| invalid("Tahoma font is missing"))?;
+            .ok_or_else(|| invalid(format!("Font {name} is missing")))?;
         let mut data = crate::map::native_data(package, font)?;
         let mut pages = Vec::new();
         for _ in 0..data.count(2)? {
@@ -74,6 +74,19 @@ impl MenuFont {
 
     pub fn draw(&self, frame: &mut Frame, x: f32, y: f32, scale: f32, label: &str) {
         self.draw_glyphs(frame, x, y, scale, label, None);
+    }
+
+    pub(crate) fn width(&self, text: &str) -> u32 {
+        self.glyphs(text)
+            .map(|(_, [_, _, w, _])| w.max(3) + 1)
+            .sum()
+    }
+
+    pub(crate) fn line_height(&self) -> u32 {
+        self.glyphs("Ag")
+            .map(|(_, [_, _, _, h])| h)
+            .max()
+            .unwrap_or(12)
     }
 
     pub fn draw_glyphs(

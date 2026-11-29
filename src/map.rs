@@ -102,7 +102,7 @@ pub struct Map {
     pub(crate) lift_exits: Vec<LiftExit>,
     pub collision: Collision,
     zone_names: Vec<Option<String>>,
-    pub sky_origin: Option<Vec3>,
+    pub(crate) sky: Option<SkyView>,
     pub ambient: Vec<crate::sound::Emitter>,
     pub music: Option<crate::music::Track>,
     pub movers: Vec<crate::mover::Mover>,
@@ -126,6 +126,13 @@ pub struct Map {
     pub powerups: crate::game::PowerupArt,
     pub liquid_audio: Vec<[Option<Arc<crate::sound::Wave>>; 2]>,
     pub teleporters: Vec<crate::teleport::Teleporter>,
+}
+
+pub(crate) struct SkyView {
+    pub zone: usize,
+    pub position: Vec3,
+    pub rotation: Vec3,
+    pub rotation_rate: Vec3,
 }
 
 impl Map {
@@ -177,7 +184,7 @@ impl Map {
             path.file_stem()
                 .is_some_and(|stem| stem.eq_ignore_ascii_case("CityIntro"))
         });
-        let (mut faces, mut collision, sky_origin, zone_actors, missing_bsp_materials) =
+        let (mut faces, mut collision, sky, zone_actors, missing_bsp_materials) =
             read_bsp(package, model, &actors, path, city_intro.is_some())
                 .map_err(|error| invalid(format!("Model: {error}")))?;
         if faces.is_empty() {
@@ -193,7 +200,7 @@ impl Map {
         let music = path.and_then(|path| crate::music::load(package, &actors, path));
         let movers = crate::mover::Mover::load(package, &actors, path, &mut collision)?;
         let crate::props::Scene {
-            props,
+            mut props,
             arsenal,
             hud,
             player,
@@ -245,6 +252,16 @@ impl Map {
         } else {
             zones
         };
+        for prop in &mut props {
+            prop.sky_zone = collision.regions.zone_index(prop.position).filter(|&zone| {
+                zone_actors
+                    .get(zone)
+                    .and_then(|id| usize::try_from(*id).ok())
+                    .and_then(|id| id.checked_sub(1))
+                    .and_then(|index| package.exports.get(index))
+                    .is_some_and(|actor| package.object_name(actor.class) == Some("SkyZoneInfo"))
+            });
+        }
         let zone_names = zone_actors
             .iter()
             .map(|&reference| {
@@ -465,7 +482,7 @@ impl Map {
             lift_exits,
             collision,
             zone_names,
-            sky_origin,
+            sky,
             ambient,
             music,
             movers,
@@ -801,7 +818,7 @@ fn read_bsp(
 ) -> io::Result<(
     Vec<Face>,
     Collision,
-    Option<Vec3>,
+    Option<SkyView>,
     Vec<i32>,
     MissingMaterials,
 )> {
@@ -821,20 +838,36 @@ fn read_bsp(
     } else {
         [0.30; 3]
     }; 64];
-    let mut sky_origin = None;
-    for (sky, actor) in sky_zones.iter_mut().zip(zones.iter().copied()) {
+    let mut sky_view = None;
+    let mut high_detail = false;
+    for (zone, (sky, actor)) in sky_zones.iter_mut().zip(zones.iter().copied()).enumerate() {
         if let Some(export) = usize::try_from(actor)
             .ok()
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| package.exports.get(i))
             && package.object_name(export.class) == Some("SkyZoneInfo")
         {
+            *sky = true;
             let mut props = package.properties(export)?;
-            while let Some((name, mut value)) = props.next()? {
-                if name == "Location" {
-                    sky_origin.get_or_insert(Vec3::read(&mut value)?);
-                    *sky = true;
+            let mut position = Vec3::default();
+            let mut detail = false;
+            while let Some(mut prop) = props.next_tag()? {
+                match prop.name {
+                    "Location" => position = Vec3::read(&mut prop.value)?,
+                    "bHighDetail" => detail = prop.boolean.unwrap_or(false),
+                    _ => {}
                 }
+            }
+            if detail || !high_detail {
+                let (rotation, rotation_rate) =
+                    crate::props::actor_rotation(package.properties(export)?)?;
+                sky_view = Some(SkyView {
+                    zone,
+                    position,
+                    rotation,
+                    rotation_rate,
+                });
+                high_detail = detail;
             }
         }
     }
@@ -915,6 +948,20 @@ fn read_bsp(
         if surface.flags & 1 != 0 {
             continue;
         }
+        let in_sky = node.zones.into_iter().any(|zone| {
+            usize::try_from(zone)
+                .ok()
+                .and_then(|zone| sky_zones.get(zone))
+                .copied()
+                == Some(true)
+        });
+        if in_sky
+            && sky_view
+                .as_ref()
+                .is_some_and(|view| !node.zones.contains(&(view.zone as i32)))
+        {
+            continue;
+        }
         let normal = *vectors
             .get(surface.normal)
             .ok_or_else(|| invalid("Invalid BSP normal"))?;
@@ -954,13 +1001,7 @@ fn read_bsp(
         let mut face = Face {
             mesh_triangle: None,
             flags: surface.flags,
-            sky: node.zones.into_iter().any(|zone| {
-                usize::try_from(zone)
-                    .ok()
-                    .and_then(|zone| sky_zones.get(zone))
-                    .copied()
-                    == Some(true)
-            }),
+            sky: in_sky,
             texture: textures.get(&surface.material).cloned(),
             lightmap: None,
             origin: texture_vector(&points, surface.origin),
@@ -1002,7 +1043,7 @@ fn read_bsp(
         }
         faces.push(face);
     }
-    Ok((faces, collision, sky_origin, zones, missing))
+    Ok((faces, collision, sky_view, zones, missing))
 }
 
 fn read_vectors(reader: &mut Reader<'_>) -> io::Result<Vec<Vec3>> {

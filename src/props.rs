@@ -403,6 +403,31 @@ pub struct Prop {
     pub pickup_sound: Option<Arc<Wave>>,
     pub respawn_time: Option<f32>,
     pub cinematic: Option<CinematicMotion>,
+    pub sky_zone: Option<usize>,
+    pub rotation: Vec3,
+    pub rotation_rate: Vec3,
+}
+
+pub(crate) fn actor_rotation(mut properties: Properties<'_, '_>) -> io::Result<(Vec3, Vec3)> {
+    let mut rotation = Vec3::default();
+    let mut rate = Vec3::default();
+    let mut rotating = false;
+    while let Some((name, mut value)) = properties.next()? {
+        match name {
+            "Rotation" => rotation = read_rotation(&mut value)?,
+            "RotationRate" => {
+                let mut radians = || {
+                    Ok::<_, io::Error>(
+                        value.u32()? as i32 as f32 * (std::f32::consts::TAU / 65536.0),
+                    )
+                };
+                rate = Vec3(radians()?, radians()?, radians()?);
+            }
+            "Physics" => rotating = value.byte()? == 5,
+            _ => {}
+        }
+    }
+    Ok((rotation, if rotating { rate } else { Vec3::default() }))
 }
 
 pub struct CinematicMotion {
@@ -520,6 +545,7 @@ pub fn load(
                 | "unreali"
                 | "soldierskins"
                 | "ladrstatic"
+                | "ladderfonts"
         ) && !characters::supporting_package(&name)
             && !(training && name == "tutvoiceas")
             && !(dm_training && name == "tutvoicedm")
@@ -552,7 +578,7 @@ pub fn load(
                 else {
                     continue;
                 };
-                if characters::supporting_package(&name)
+                if (characters::supporting_package(&name) || name == "ladderfonts")
                     && path
                         .extension()
                         .and_then(|ext| ext.to_str())
@@ -977,6 +1003,9 @@ pub fn load(
                 }),
                 respawn_time: visual.respawn_time.filter(|value| *value > 0.0),
                 cinematic,
+                sky_zone: None,
+                rotation: placement.rotation,
+                rotation_rate: actor_rotation(map.properties(actor)?)?.1,
                 visible: true,
                 pickup_sound: cached_wave(&assets, &mut waves, visual.pickup_sound).or_else(|| {
                     cached_wave(
@@ -1208,6 +1237,18 @@ pub fn load(
                     Weapon::Translocator => &[226, 308, 309, 310, 316, 321],
                     Weapon::Enforcer => &[369, 370, 374, 375, 376],
                 };
+                if weapon == Weapon::Shock
+                    && mesh.triangles.get(0).is_some_and(|triangle| {
+                        [48, 52, 53, 54, 60, 61].iter().all(|&index| {
+                            mesh.triangles.get(index).is_some_and(|neighbor| {
+                                neighbor.vertices[2] == triangle.vertices[2]
+                            })
+                        })
+                    })
+                {
+                    // All triangles in the front cap share the vertex on the bore axis.
+                    weapon_assets.muzzle_triangle = Some((0, [2, 2]));
+                }
                 if weapon == Weapon::Enforcer
                     && matches!(package.name(export.name).ok(), Some("AutoML" | "AutoMR"))
                 {
@@ -1366,6 +1407,17 @@ pub fn load(
         doll: hud_texture("Man"),
         belt: hud_texture("ManBelt"),
         amp: hud_texture("I_UDamage"),
+        #[cfg(windows)]
+        radio_fonts: [
+            ("engine", "SmallFont"),
+            ("ladderfonts", "UTLadder10"),
+            ("ladderfonts", "UTLadder14"),
+            ("ladderfonts", "UTLadder16"),
+        ]
+        .map(|(package, name)| {
+            let package = &assets.packages[*assets.names.get(package)?];
+            crate::frontend::font::MenuFont::load(package, name).ok()
+        }),
     };
     let mut pickup_sound = |name| {
         let sound = ["botpack", "unrealshare", "unreali"]

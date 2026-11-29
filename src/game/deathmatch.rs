@@ -6724,6 +6724,7 @@ mod tests {
         game.time += 0.16;
         assert_eq!(game.speech_location(), Some("Asteroid"));
         assert_eq!(game.recent_frags().count(), 1);
+        assert!(map.hud.radio_fonts.iter().all(Option::is_some));
     }
 
     fn arena() -> Map {
@@ -8586,6 +8587,9 @@ mod tests {
             pickup_sound: None,
             respawn_time: Some(0.5),
             cinematic: None,
+            sky_zone: None,
+            rotation: Vec3::default(),
+            rotation_rate: Vec3::default(),
         });
         let mut game = Match::new(
             &map,

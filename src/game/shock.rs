@@ -205,6 +205,7 @@ pub enum Visual<'a> {
         start: Vec3,
         end: Vec3,
         glow: f32,
+        local: bool,
     },
     Sprite {
         position: Vec3,
@@ -657,6 +658,7 @@ impl Shots {
                     start,
                     end: beam.end,
                     glow,
+                    local: beam.owner == 0,
                 });
                 let forward = delta * length.recip();
                 let (right, up) = axes(forward);

@@ -108,6 +108,7 @@ impl WeaponLighting<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct View {
     eye: Vec3,
     right: Vec3,
@@ -207,7 +208,7 @@ impl View {
                 if end_depth <= NEAR {
                     return point;
                 }
-                // Put the point cloud on the muzzle's screen ray at a useful
+                // Put the beam on the muzzle's screen ray at a useful
                 // world depth. If a wall is close, shorten this same ray.
                 let depth = (end_depth * 0.6).clamp(NEAR, 72.0);
                 let anchor = self.muzzle_at(local, depth, zoom);
@@ -420,15 +421,28 @@ impl Frame {
             commands.clear();
         }
         self.update_lighting(map, time);
-        if let Some(position) = map.sky_origin {
+        if let Some(sky) = &map.sky {
             self.layer(Layer::Sky);
             let sky_camera = Camera {
-                position,
+                position: sky.position,
                 yaw: camera.yaw,
                 pitch: camera.pitch,
             };
+            let angles = sky.rotation + sky.rotation_rate * time;
+            let rotate = |axis| crate::mover::rotate(axis, angles);
+            let mut view = self.camera_view(&sky_camera);
+            view.right = rotate(view.right);
+            view.up = rotate(view.up);
+            view.forward = rotate(view.forward);
             self.clear();
-            self.draw_faces(&map.faces, &sky_camera, time, true);
+            self.draw_faces_in_view(&map.faces, &view, time, true, None, None);
+            for prop in map
+                .props
+                .iter()
+                .filter(|prop| prop.visible && prop.sky_zone == Some(sky.zone))
+            {
+                self.draw_prop(map, prop, view, time, None);
+            }
             std::mem::swap(&mut self.sky, &mut self.pixels);
         } else {
             self.sky.fill(0x0d1520);
@@ -450,7 +464,11 @@ impl Frame {
                 None,
             );
         }
-        for prop in map.props.iter().filter(|prop| prop.visible) {
+        for prop in map
+            .props
+            .iter()
+            .filter(|prop| prop.visible && prop.sky_zone.is_none())
+        {
             let parent = prop.tag.and_then(|tag| {
                 map.movers
                     .iter()
@@ -460,25 +478,7 @@ impl Frame {
                 || self.camera_view(camera),
                 |mover| self.mover_view(camera, mover),
             );
-            if view.point(prop.position).2 + prop.radius >= NEAR {
-                let pose = prop.cinematic.as_ref().and_then(|actor| {
-                    let time = time - actor.started?;
-                    actor
-                        .animation
-                        .sample(time.min((actor.animation.duration() - 0.001).max(0.0)))
-                });
-                self.draw_lit_faces(
-                    pose.map_or(prop.faces.as_slice(), |pose| pose.current),
-                    &view,
-                    time,
-                    false,
-                    pose,
-                    None,
-                    &map.scene_lights,
-                    parent,
-                    None,
-                );
-            }
+            self.draw_prop(map, prop, view, time, parent);
         }
         let view = self.camera_view(camera);
         if static_turrets && let Some(assault) = &map.assault {
@@ -570,6 +570,49 @@ impl Frame {
                 corona.color,
             );
         }
+    }
+
+    fn draw_prop(
+        &mut self,
+        map: &Map,
+        prop: &crate::props::Prop,
+        mut view: View,
+        time: f32,
+        parent: Option<&crate::mover::Mover>,
+    ) {
+        if view.point(prop.position).2 + prop.radius < NEAR {
+            return;
+        }
+        if prop.rotation_rate.dot(prop.rotation_rate) > 0.0 {
+            let now = prop.rotation + prop.rotation_rate * time;
+            let rotate = crate::mover::rotate;
+            let x = rotate(Vec3(1.0, 0.0, 0.0), now);
+            let y = rotate(Vec3(0.0, 1.0, 0.0), now);
+            let z = rotate(Vec3(0.0, 0.0, 1.0), now);
+            let inverse =
+                |axis: Vec3| rotate(Vec3(axis.dot(x), axis.dot(y), axis.dot(z)), prop.rotation);
+            view.eye = prop.position + inverse(view.eye - prop.position);
+            view.right = inverse(view.right);
+            view.up = inverse(view.up);
+            view.forward = inverse(view.forward);
+        }
+        let pose = prop.cinematic.as_ref().and_then(|actor| {
+            let time = time - actor.started?;
+            actor
+                .animation
+                .sample(time.min((actor.animation.duration() - 0.001).max(0.0)))
+        });
+        self.draw_lit_faces(
+            pose.map_or(prop.faces.as_slice(), |pose| pose.current),
+            &view,
+            time,
+            false,
+            pose,
+            None,
+            &map.scene_lights,
+            parent,
+            None,
+        );
     }
 
     fn mover_view(&self, camera: &Camera, mover: &crate::mover::Mover) -> View {
@@ -753,7 +796,7 @@ impl Frame {
             .visuals(&map.ordnance, game.time, |visual| {
                 self.draw_world_effect(&view, game.time, visual);
             });
-        self.draw_shock(map, &view, &game.shock, game.time, |point, effect| {
+        let shock_tip = self.draw_shock(map, &view, &game.shock, game.time, |point, effect| {
             view.attach_shock(map, muzzle, point, effect, zoom)
         });
         for &effect in &game.hammer_effects {
@@ -943,6 +986,11 @@ impl Frame {
                     skin,
                     walk_bob,
                 );
+                if player.weapon == Weapon::Shock
+                    && let Some(tip) = shock_tip
+                {
+                    self.draw_shock_tip(tip);
+                }
             }
         }
         self.layer(Layer::Hud);
@@ -1328,7 +1376,7 @@ impl Frame {
         for effect in game.visible_effects() {
             self.effect(camera, effect);
         }
-        self.draw_shock(map, &view, &game.shock, time, |point, effect| {
+        let shock_tip = self.draw_shock(map, &view, &game.shock, time, |point, effect| {
             view.attach_shock(map, muzzle, point, effect, zoom)
         });
         if let Some(beam) = &game.pulse_beam {
@@ -1357,6 +1405,11 @@ impl Frame {
                 skin,
                 game.walk_bob,
             );
+            if game.weapon == Weapon::Shock
+                && let Some(tip) = shock_tip
+            {
+                self.draw_shock_tip(tip);
+            }
         }
         self.layer(Layer::Hud);
         if self.draw_guidance_hud(
@@ -1393,13 +1446,42 @@ impl Frame {
         shots: &shock::Shots,
         time: f32,
         attach: impl Fn(Vec3, shock::MuzzleEffect) -> Vec3,
-    ) {
+    ) -> Option<(Vec3, Vec3, f32)> {
+        let mut tip = None;
         if let Some(assets) = shock::assets(map) {
             shots.visuals(assets, time, attach, |visual| match visual {
-                Visual::Beam { start, end, glow } => {
+                Visual::Beam {
+                    start,
+                    end,
+                    glow,
+                    local,
+                } => {
                     if let Some((a, b)) = self.project_segment(view.point(start), view.point(end)) {
-                        self.draw_light_line(a, b, 4.0, pack([114.0, 32.0, 203.0], glow * glow));
-                        self.draw_light_line(a, b, 1.45, pack([224.0, 165.0, 255.0], glow));
+                        let mode = Mode::ScreenDepth;
+                        self.draw_light_line(
+                            a,
+                            b,
+                            6.0,
+                            [pack([49.0, 12.0, 94.0], glow * glow); 2],
+                            mode,
+                        );
+                        self.draw_light_line(
+                            a,
+                            b,
+                            3.7,
+                            [pack([108.0, 35.0, 176.0], glow); 2],
+                            mode,
+                        );
+                        self.draw_light_line(
+                            a,
+                            b,
+                            2.2,
+                            [pack([215.0, 153.0, 250.0], glow); 2],
+                            mode,
+                        );
+                        if local {
+                            tip = Some((a, b, glow));
+                        }
                     }
                 }
                 Visual::Sprite {
@@ -1427,6 +1509,22 @@ impl Frame {
                 }
             });
         }
+        tip
+    }
+
+    fn draw_shock_tip(&mut self, (muzzle, end, glow): (Vec3, Vec3, f32)) {
+        // The world beam and gun use separate depth passes. Keep the first few
+        // pixels visible at their shared screen-space anchor on the bore.
+        let delta = end - muzzle;
+        let size = 27.0 * (self.height as f32 / HEIGHT as f32).max(1.0);
+        let extent = (size / delta.0.hypot(delta.1).max(1.0)).min(1.0);
+        self.draw_light_line(
+            muzzle,
+            muzzle + delta * extent,
+            2.2,
+            [pack([188.0, 128.0, 237.0], glow), 0],
+            Mode::Screen,
+        );
     }
 
     fn draw_pulse_beam(
@@ -1906,7 +2004,15 @@ impl Frame {
             return;
         };
         if let Some(commands) = &mut self.commands {
-            effect_geometry(commands, (self.width, self.height), a, b, effect.color, 1.0);
+            effect_geometry(
+                commands,
+                (self.width, self.height),
+                a,
+                b,
+                [effect.color; 2],
+                1.0,
+                Mode::ScreenDepth,
+            );
             return;
         }
         let delta = b - a;
@@ -1949,11 +2055,20 @@ impl Frame {
         Some((to_screen(a), to_screen(b)))
     }
 
-    fn draw_light_line(&mut self, a: Vec3, b: Vec3, width: f32, color: u32) {
+    fn draw_light_line(&mut self, a: Vec3, b: Vec3, width: f32, colors: [u32; 2], mode: Mode) {
         if let Some(commands) = &mut self.commands {
-            effect_geometry(commands, (self.width, self.height), a, b, color, width);
+            effect_geometry(
+                commands,
+                (self.width, self.height),
+                a,
+                b,
+                colors,
+                width,
+                mode,
+            );
             return;
         }
+        let channels = colors.map(|color| [16, 8, 0].map(|shift| ((color >> shift) & 255) as f32));
         let delta = b - a;
         let length_squared = delta.0 * delta.0 + delta.1 * delta.1;
         let radius = width * (self.height as f32 / HEIGHT as f32).max(1.0);
@@ -1969,8 +2084,14 @@ impl Frame {
                     ((dx * delta.0 + dy * delta.1) / length_squared.max(0.01)).clamp(0.0, 1.0);
                 let index = y as usize * self.width + x as usize;
                 if (dx - fraction * delta.0).hypot(dy - fraction * delta.1) <= radius
-                    && a.2 + fraction * delta.2 > self.depth[index]
+                    && (mode == Mode::Screen || a.2 + fraction * delta.2 > self.depth[index])
                 {
+                    let color = pack(
+                        std::array::from_fn(|i| {
+                            channels[0][i] * (1.0 - fraction) + channels[1][i] * fraction
+                        }),
+                        1.0,
+                    );
                     self.pixels[index] = blend_light(color, self.pixels[index]);
                 }
             }
@@ -2603,17 +2724,20 @@ fn effect_geometry(
     (w, h): (usize, usize),
     a: Vec3,
     b: Vec3,
-    color: u32,
+    colors: [u32; 2],
     width: f32,
+    mode: Mode,
 ) {
     let delta = b - a;
     let length = delta.0.hypot(delta.1);
-    let color = [
-        ((color >> 16) & 255) as f32 / 255.0,
-        ((color >> 8) & 255) as f32 / 255.0,
-        (color & 255) as f32 / 255.0,
-        0.0,
-    ];
+    let colors = colors.map(|color| {
+        [
+            ((color >> 16) & 255) as f32 / 255.0,
+            ((color >> 8) & 255) as f32 / 255.0,
+            (color & 255) as f32 / 255.0,
+            0.0,
+        ]
+    });
     let pixel_scale = h as f32 / HEIGHT as f32;
     let corners = if length < 1.0 {
         let size = (b.2 * 960.0).clamp(3.0, 13.0) * pixel_scale;
@@ -2627,17 +2751,17 @@ fn effect_geometry(
         let cross = Vec3(-delta.1, delta.0, 0.0) * (width * pixel_scale.max(1.0) / length);
         [a - cross, a + cross, b + cross, b - cross]
     };
-    let [a, b, c, d] = corners.map(|p| GpuVertex {
-        position: ndc(p, [w, h]),
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| GpuVertex {
+        position: ndc(corners[i], [w, h]),
         uv: [0.0; 2],
         light_uv: [0.0; 2],
         bounds: [0.0, 0.0, 0.0, -1.0],
-        color,
+        color: colors[i / 2],
     });
     commands.push(
         Material {
             texture: commands::WHITE,
-            mode: Mode::ScreenDepth,
+            mode,
         },
         &[a, b, c, a, c, d],
     );
@@ -2663,6 +2787,64 @@ mod muzzle_tests {
     use super::*;
     use crate::game::deathmatch::{Match, Mode, Rules};
     use crate::package::Package;
+
+    #[test]
+    #[ignore = "requires the reference-client map"]
+    fn facing_worlds_draws_the_rotating_high_detail_sky_and_boulders() {
+        let path = Path::new("local/reference-client/Maps/CTF-Face.unr");
+        let bytes = std::fs::read(path).unwrap();
+        let mut map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
+        let sky = map.sky.as_ref().unwrap();
+        assert!(sky.position.1 > 20_000.0);
+        assert!(sky.rotation_rate.2 > 0.07);
+        let boulders = map
+            .props
+            .iter()
+            .filter(|prop| {
+                prop.sky_zone == Some(sky.zone) && prop.rotation_rate.dot(prop.rotation_rate) > 0.0
+            })
+            .count();
+        assert_eq!(boulders, 10);
+        let camera = Camera {
+            position: Vec3(2540.0, 161.0, -1345.0),
+            yaw: -1.57,
+            pitch: -0.4,
+        };
+        let mut initial = Frame::new();
+        initial.draw_scene(&map, &camera, 0.0, false);
+        let mut later = Frame::new();
+        later.draw_scene(&map, &camera, 12.0, false);
+        let changed = initial
+            .sky
+            .iter()
+            .zip(&later.sky)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > WIDTH * HEIGHT / 8,
+            "only {changed} sky pixels changed"
+        );
+        let zone = map.sky.as_ref().unwrap().zone;
+        map.sky.as_mut().unwrap().rotation_rate = Vec3::default();
+        later.draw_scene(&map, &camera, 2.0, false);
+        assert_ne!(
+            initial.sky, later.sky,
+            "the boulders move even with the sky camera held still"
+        );
+        map.props.retain(|prop| prop.sky_zone != Some(zone));
+        let mut no_boulders = Frame::new();
+        no_boulders.draw_scene(&map, &camera, 0.0, false);
+        let visible_boulders = initial
+            .sky
+            .iter()
+            .zip(&no_boulders.sky)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            visible_boulders > 100,
+            "only {visible_boulders} pixels show sky props"
+        );
+    }
 
     #[test]
     #[ignore = "requires the installed GOTY Enforcer and its flash textures"]
@@ -2738,6 +2920,17 @@ mod muzzle_tests {
         let frame = Frame::new();
         let art = &map.arsenal[&Weapon::Shock];
         let pose = art.primary_motion.sample(0.08).unwrap();
+        let center = |faces: &[Face]| {
+            faces
+                .iter()
+                .find(|face| face.mesh_triangle == Some(0))
+                .unwrap()
+                .vertices[2]
+        };
+        let center =
+            center(pose.current) + (center(pose.next) - center(pose.current)) * pose.fraction;
+        let muzzle_delta = art.muzzle_position(pose).unwrap() - center;
+        assert!(muzzle_delta.dot(muzzle_delta) < 0.0001);
         let offset = weapon_bob(art, Vec3(0.0, 2.5, -4.0));
         let muzzle = art.muzzle_position(pose).unwrap() + offset;
         let point = Vec3(30.0, -5.0, -8.0);
@@ -2777,6 +2970,15 @@ mod muzzle_tests {
             );
             let effect = pixel(view.point(start), zoom);
             assert!((barrel.0 - effect.0).abs() < 0.01 && (barrel.1 - effect.1).abs() < 0.01);
+            let hit = pixel(view.point(Vec3(target, 0.0, 0.0)), zoom);
+            let mut foreground = Frame::new();
+            foreground.depth.fill(1.0);
+            foreground.draw_shock_tip((effect, hit, 1.0));
+            let at_bore = effect.1.floor() as usize * WIDTH + effect.0.floor() as usize;
+            assert_ne!(
+                foreground.pixels[at_bore], 0,
+                "weapon depth hid the beam at the bore"
+            );
         }
     }
 

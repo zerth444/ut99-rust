@@ -358,9 +358,22 @@ impl Hud {
         } else {
             format!("{speaker}: {text}")
         };
-        let lines = self.wrap_lines(&label, text_width, scale);
+        let font = map.hud.radio_font(frame.width);
+        let font_scale = (frame.width as f32 / 1920.0).max(1.0);
+        let wrap = |text: &str| {
+            if let Some(font) = font {
+                wrap_words(text, text_width as f32 / font_scale, |word| {
+                    font.width(word) as f32
+                })
+            } else {
+                self.wrap_lines(text, text_width, scale)
+            }
+        };
+        let lines = wrap(&label);
         let lines = &lines[..lines.len().min(4)];
-        let line_height = px(17.0);
+        let line_height = font.map_or(px(17.0), |font| {
+            (font.line_height() as f32 * font_scale).ceil() as i32
+        });
         let max_frags = 4_usize.saturating_sub(lines.len());
         let height = portrait_width.max(2 * inset + 4 * line_height);
         let accent = match team {
@@ -369,10 +382,21 @@ impl Hud {
             _ => [0.82, 0.88, 0.92],
         };
         let background = accent.map(|channel| channel * 0.16);
-        frame.shade([-slide, 0, width, height], background, 0.68);
-        frame.shade([-slide, height - 1, width, 1], accent, 0.65);
+        frame.shade([-slide, 0, width, height], background, 0.60);
+        let line = px(2.0).max(1);
+        frame.shade([-slide, height - line, width, line], accent, 0.48);
         if let Some(portrait) = portrait {
             let (w, h) = portrait.size();
+            frame.shade(
+                [
+                    inset - slide - line,
+                    inset - line,
+                    portrait_size + 2 * line,
+                    portrait_size + 2 * line,
+                ],
+                accent,
+                0.47,
+            );
             frame.tile(
                 portrait.image(0.0),
                 [inset - slide, inset, portrait_size, portrait_size],
@@ -380,17 +404,31 @@ impl Hud {
                 [1.0; 3],
             );
         }
+        let draw_line = |frame: &mut Frame, y, label: &str, tint| {
+            if let Some(font) = font {
+                font.draw_glyphs(
+                    frame,
+                    text_x as f32,
+                    y as f32,
+                    font_scale,
+                    label,
+                    Some(tint),
+                );
+            } else if let Some(glyphs) = &self.scoreboard_glyphs {
+                glyphs.draw(frame, text_x, y, scale, label, tint);
+            }
+        };
         let mut y = inset;
         let frags = game.recent_frags();
         let skip = frags.clone().count().saturating_sub(max_frags);
         for frag in frags.skip(skip) {
-            if let Some(first_line) = self.wrap_lines(frag, text_width, scale).first() {
-                self.text(frame, text_x, y, scale, first_line, [1.0, 0.59, 0.51]);
+            if let Some(first_line) = wrap(frag).first() {
+                draw_line(frame, y, first_line, [1.0, 0.59, 0.51]);
                 y += line_height;
             }
         }
         for line in lines {
-            self.text(frame, text_x, y, scale, line, [0.94, 0.97, 1.0]);
+            draw_line(frame, y, line, [0.91, 0.94, 0.88]);
             y += line_height;
         }
         height
@@ -616,28 +654,7 @@ impl Hud {
                 .map(|ch| glyphs.advance[glyph_index(ch)])
                 .sum::<i32>()
         };
-        let limit = (width as f32 * 2.0 / scale) as i32;
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        let mut advance = 0;
-        let space = steps(" ");
-        for word in text.split_whitespace() {
-            let word_width = steps(word);
-            if !line.is_empty() && advance + space + word_width > limit {
-                lines.push(std::mem::take(&mut line));
-                advance = 0;
-            }
-            if !line.is_empty() {
-                line.push(' ');
-                advance += space;
-            }
-            line.push_str(word);
-            advance += word_width;
-        }
-        if !line.is_empty() {
-            lines.push(line);
-        }
-        lines
+        wrap_words(text, width as f32 * 2.0 / scale, |word| steps(word) as f32)
     }
 
     pub(crate) fn text(
@@ -654,6 +671,30 @@ impl Hud {
         };
         glyphs.draw(frame, x, y, scale, text, color);
     }
+}
+
+fn wrap_words(text: &str, limit: f32, steps: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut advance = 0.0;
+    let space = steps(" ");
+    for word in text.split_whitespace() {
+        let word_width = steps(word);
+        if !line.is_empty() && advance + space + word_width > limit {
+            lines.push(std::mem::take(&mut line));
+            advance = 0.0;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+            advance += space;
+        }
+        line.push_str(word);
+        advance += word_width;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 impl GlyphAtlas {

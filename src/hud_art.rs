@@ -71,9 +71,24 @@ pub struct Art {
     pub doll: Option<Arc<Texture>>,
     pub belt: Option<Arc<Texture>>,
     pub amp: Option<Arc<Texture>>,
+    #[cfg(windows)]
+    pub radio_fonts: [Option<crate::frontend::font::MenuFont>; 4],
 }
 
 impl Art {
+    #[cfg(windows)]
+    pub(crate) fn radio_font(&self, width: usize) -> Option<&crate::frontend::font::MenuFont> {
+        let slot = match width {
+            0..640 => 0,
+            640..800 => 1,
+            800..1024 => 2,
+            _ => 3,
+        };
+        self.radio_fonts[..=slot]
+            .iter()
+            .rev()
+            .find_map(Option::as_ref)
+    }
     pub fn ready(&self) -> bool {
         self.elements.is_some() && self.weapons.is_some()
     }
