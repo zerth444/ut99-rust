@@ -281,6 +281,7 @@ pub(super) trait Targets {
         target: Target,
         owner: usize,
         damage: u16,
+        point: Vec3,
         direction: Vec3,
         sounds: &mut SoundEvents,
     ) -> Option<Blast>;
@@ -323,6 +324,7 @@ impl Targets for PracticeTargets<'_> {
         target: Target,
         _: usize,
         damage: u16,
+        _: Vec3,
         _: Vec3,
         sounds: &mut SoundEvents,
     ) -> Option<Blast> {
@@ -469,7 +471,7 @@ impl Shots {
             let (end, normal, blob, ring) = match target {
                 Some((target, at)) => {
                     let point = start + delta * at;
-                    let blast = targets.hit(target, owner, 40, direction, sounds);
+                    let blast = targets.hit(target, owner, 40, point, direction, sounds);
                     (
                         point,
                         direction * -1.0,
@@ -587,6 +589,7 @@ impl Shots {
                                     target,
                                     bolt.owner,
                                     assets.damage as u16,
+                                    bolt.position + visible * at,
                                     bolt.direction,
                                     sounds,
                                 )

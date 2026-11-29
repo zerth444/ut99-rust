@@ -119,6 +119,7 @@ pub struct Map {
     pub player_clips: crate::game::ActorClips,
     pub player_gibs:
         [Option<crate::game::deathmatch::dm_training::gibs::Art>; crate::props::GIB_FAMILIES],
+    pub(crate) blood: crate::game::feedback::BloodArt,
     pub player_gib_sound: Option<Arc<crate::sound::Wave>>,
     pub characters: crate::props::characters::Characters,
     pub ordnance: crate::game::ordnance::Arsenal,
@@ -214,6 +215,7 @@ impl Map {
             player_idle,
             player_clips,
             player_gibs,
+            blood,
             player_gib_sound,
             characters,
             ordnance,
@@ -507,6 +509,7 @@ impl Map {
             player_idle,
             player_clips,
             player_gibs,
+            blood,
             player_gib_sound,
             characters,
             ordnance,

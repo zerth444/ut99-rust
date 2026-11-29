@@ -208,6 +208,45 @@ impl View {
         )
     }
 
+    fn weapon_attachment(
+        &self,
+        position: Vec3,
+        yaw: f32,
+        pose: crate::game::Pose<'_>,
+        tween: Option<(crate::game::Pose<'_>, f32)>,
+    ) -> Option<Self> {
+        let socket = pose.current.last().filter(|face| face.flags & 1 != 0)?;
+        let id = socket.mesh_triangle;
+        let next = pose_face(pose.next, id).unwrap_or(socket);
+        let previous = tween.and_then(|(old, blend)| {
+            let from = pose_face(old.current, id)?;
+            Some((
+                (from, pose_face(old.next, id).unwrap_or(from), old.fraction),
+                blend,
+            ))
+        });
+        let world = |point| crate::mover::rotate(point, Vec3(0.0, yaw, 0.0));
+        let [a, b, c] = [0, 1, 2].map(|i| {
+            world(tween_face(
+                (socket, next, pose.fraction),
+                previous,
+                |face| face.vertices[i],
+            ))
+        });
+        let forward = crate::mover::unit(b - a);
+        let right = crate::mover::unit(forward.cross(c - a));
+        if forward.dot(forward) < 0.9 || right.dot(right) < 0.9 {
+            return None;
+        }
+        Some(self.basis_model(
+            position + (a + c) * 0.5,
+            forward,
+            right,
+            forward.cross(right),
+            Vec3(1.0, 1.0, 1.0),
+        ))
+    }
+
     fn attach_muzzle(
         &self,
         map: &Map,
@@ -920,7 +959,32 @@ impl Frame {
                     None,
                     tween,
                 );
+                if fighter.health > 0
+                    && fighter.has_weapon()
+                    && let Some(art) = map.arsenal.get(&fighter.weapon)
+                    && let Some(hand) = view.weapon_attachment(position, yaw, pose, tween)
+                {
+                    let firing = art.held_fire[usize::from(fighter.last_alt)]
+                        .sample(game.time - fighter.fired_at);
+                    self.draw_lit_faces(
+                        firing.map_or(art.held.as_slice(), |pose| pose.current),
+                        &hand,
+                        game.time,
+                        false,
+                        firing,
+                        skin.map(|_| 1.0),
+                        &[],
+                        None,
+                        skin,
+                    );
+                }
             }
+        }
+        for hit in &game.blood_hits {
+            hit.draw(&map.blood, game.time, |point, image, scale, puff| {
+                let mode = if puff { Mode::ScreenDepth } else { Mode::World };
+                self.world_sprite_mode(&view, point, image, scale, 1.0, mode);
+            });
         }
         for trace in &game.traces {
             let art = &map.ordnance[trace.explosion as usize];
@@ -1057,6 +1121,9 @@ impl Frame {
             }
         }
         self.layer(Layer::Hud);
+        let (gain, fog) = game.damage_flash.view();
+        self.screen_flash(gain, fog);
+        self.draw_shield_tint(0.16 - (game.time - player.shield_at));
         if game.finished || scoreboard || end_camera.is_some() {
             return;
         }
@@ -1069,10 +1136,6 @@ impl Frame {
         ) {
             return;
         }
-        self.draw_hit_tint(
-            0.20 - (game.time - player.hurt_at),
-            0.16 - (game.time - player.shield_at),
-        );
         let hud = game.hud_state(map, game.hud_scale);
         map.hud.draw(self, &hud, &map.arsenal);
         if player.zoomed() && !piloting && player.health > 0 && !game.finished {
@@ -1466,6 +1529,9 @@ impl Frame {
             }
         }
         self.layer(Layer::Hud);
+        let (gain, fog) = game.damage_flash.view();
+        self.screen_flash(gain, fog);
+        self.draw_shield_tint(game.shield_flash_until - game.time);
         if self.draw_guidance_hud(
             map,
             game.time,
@@ -1475,10 +1541,6 @@ impl Frame {
         ) {
             return;
         }
-        self.draw_hit_tint(
-            game.hit_flash_until - game.time,
-            game.shield_flash_until - game.time,
-        );
         map.hud.draw(
             self,
             &crate::hud_art::State::practice(game, &map.arsenal),
@@ -1684,11 +1746,10 @@ impl Frame {
         false
     }
 
-    fn draw_hit_tint(&mut self, red_left: f32, shield_left: f32) {
-        let red = (red_left / 0.20).clamp(0.0, 1.0) * 0.22;
+    fn draw_shield_tint(&mut self, shield_left: f32) {
         let shield = (shield_left / 0.16).clamp(0.0, 1.0) * 0.18;
-        if red > 0.0 || shield > 0.0 {
-            let tint = [red.max(shield), shield, shield * 0.6];
+        if shield > 0.0 {
+            let tint = [shield, shield, shield * 0.6];
             if let Some(commands) = &mut self.commands {
                 quad(
                     commands,

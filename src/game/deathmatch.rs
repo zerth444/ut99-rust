@@ -20,6 +20,7 @@ use super::{
     ArmorKind, Item, Pose, Powerup, PulseBeam, RocketAnimations, Weapon, WeaponAssets, ballistics,
     cheats::{self, Cheats, Flight},
     decals,
+    feedback::{BloodHit, DamageFlash, FlashKind},
     liquid::{Impact, LiquidState},
     ordnance,
     shock::{self, cylinder_hit},
@@ -527,6 +528,11 @@ impl Fighter {
 
     fn body_frame(&self, map: &Map, id: usize, time: f32) -> Option<BodyFrame> {
         use BodyClip::*;
+        let heavy = self.has_weapon()
+            && map
+                .arsenal
+                .get(&self.weapon)
+                .is_some_and(|art| art.held_two_handed);
         let clips = self
             .character(map)
             .map_or(&map.player_clips, |(_, model)| &model.clips);
@@ -569,6 +575,7 @@ impl Fighter {
         Some(BodyFrame {
             clip,
             age: age.max(0.0),
+            heavy,
         })
     }
 
@@ -579,6 +586,13 @@ impl Fighter {
             (&map.player_deaths, &map.player_idle, &map.player_clips),
             |(_, model)| (&model.deaths, &model.idle, &model.clips),
         );
+        let carried = |small, large: &'a super::Motion| {
+            if frame.heavy && !large.frames.is_empty() {
+                large
+            } else {
+                small
+            }
+        };
         let (clip, looping) = match frame.clip {
             Death(index) => {
                 let decapitation = character
@@ -586,19 +600,19 @@ impl Fighter {
                     .map(|(_, model)| &model.decapitation);
                 (decapitation.unwrap_or(&deaths[index]), false)
             }
-            Swim => (&clips.swim, true),
+            Swim => (carried(&clips.swim, &clips.heavy.swim), true),
             Hurt => (&clips.hurt, false),
-            Air => (&clips.air, false),
-            Land => (&clips.land, false),
-            Fire => (&clips.fire, false),
-            FireRun => (&clips.fire_run, true),
+            Air => (carried(&clips.air, &clips.heavy.air), false),
+            Land => (carried(&clips.land, &clips.heavy.land), false),
+            Fire => (carried(&clips.fire, &clips.heavy.fire), false),
+            FireRun => (carried(&clips.fire_run, &clips.heavy.fire_run), true),
             Move(gait) => (
                 match gait {
-                    Gait::Idle => idle,
+                    Gait::Idle => carried(idle, &clips.heavy.idle),
                     Gait::Strafe(side) => &clips.strafe[side],
                     Gait::Backpedal => &clips.backpedal,
-                    Gait::Walk => &clips.walk,
-                    Gait::Run => &clips.run,
+                    Gait::Walk => carried(&clips.walk, &clips.heavy.walk),
+                    Gait::Run => carried(&clips.run, &clips.heavy.run),
                 },
                 true,
             ),
@@ -614,7 +628,7 @@ impl Fighter {
     fn update_animation(&mut self, map: &Map, id: usize, before: Option<BodyFrame>, time: f32) {
         if let Some(before) = before
             && let Some(after) = self.body_frame(map, id, time)
-            && before.clip != after.clip
+            && (before.clip != after.clip || before.heavy != after.heavy)
         {
             self.animation_tween = Some((before, time));
         }
@@ -657,6 +671,7 @@ enum BodyClip {
 struct BodyFrame {
     clip: BodyClip,
     age: f32,
+    heavy: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -854,9 +869,13 @@ enum HitKind {
     Shot,
     Headshot,
     Hammer,
+    Corroded,
+    Drowned,
 }
 
+#[derive(Clone, Copy)]
 struct Hit {
+    point: Option<Vec3>,
     kind: HitKind,
     bypass_armor: bool,
     victim: usize,
@@ -929,14 +948,6 @@ impl DroppedWeapon {
     }
 }
 
-#[derive(Default)]
-struct DamageReadout {
-    target: usize,
-    health: u16,
-    armor: u16,
-    at: f32,
-}
-
 struct ShockTargets<'a> {
     game: &'a mut Match,
     map: &'a Map,
@@ -970,11 +981,13 @@ impl shock::Targets for ShockTargets<'_> {
         target: shock::Target,
         owner: usize,
         damage: u16,
+        point: Vec3,
         direction: Vec3,
         sounds: &mut SoundEvents,
     ) -> Option<shock::Blast> {
         match target {
             shock::Target::Pawn(victim) => self.hits.push(Hit {
+                point: Some(point),
                 kind: HitKind::Impact,
                 owner: Some(owner),
                 victim,
@@ -1019,6 +1032,7 @@ pub struct Match {
     pub(crate) teleports: crate::teleport::Bursts,
     cheats: Cheats,
     rated_roster: Option<RatedRoster>,
+    bot_characters: Vec<usize>,
     dm_training: Option<dm_training::Session>,
     ctf_training: Option<ctf_training::Session>,
     training_keys: Option<[String; 7]>,
@@ -1049,7 +1063,8 @@ pub struct Match {
     body_gibs: Vec<(usize, dm_training::gibs::Gibs)>,
     gib_seed: u32,
     pub(crate) drops: Vec<DroppedWeapon>,
-    outgoing_damage: Option<DamageReadout>,
+    pub(crate) damage_flash: DamageFlash,
+    pub(crate) blood_hits: Vec<BloodHit>,
     bolts: Vec<Bolt>,
     projectile_sequence: u64,
     initial_props: Vec<bool>,
@@ -1105,6 +1120,7 @@ impl Match {
             cheats: Cheats::default(),
             rules,
             rated_roster,
+            bot_characters: Vec::new(),
             dm_training,
             ctf_training,
             training_keys: None,
@@ -1139,7 +1155,8 @@ impl Match {
             gib_seed: 0x4769_6273,
             teleports: crate::teleport::Bursts::default(),
             drops: Vec::new(),
-            outgoing_damage: None,
+            damage_flash: DamageFlash::default(),
+            blood_hits: Vec::new(),
             bolts: Vec::new(),
             projectile_sequence: 0,
             initial_props: map.props.iter().map(|prop| prop.visible).collect(),
@@ -1171,6 +1188,17 @@ impl Match {
 
     fn enter_preview(&mut self, map: &Map) {
         if self.preview_enabled {
+            if self.rated_roster.is_none() {
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                static SEQUENCE: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.bot_characters =
+                    shuffle_characters(&map.characters, (time as u32).rotate_left(13) ^ sequence);
+            }
             self.preview = Some(preview::Preview::new(self.fighters[0].camera(map)));
         }
     }
@@ -1218,6 +1246,11 @@ impl Match {
                 .roster
                 .iter()
                 .position(|character| character.name.eq_ignore_ascii_case(name));
+        }
+        if let Some(bot) = id.checked_sub(1)
+            && !self.bot_characters.is_empty()
+        {
+            fighter.character = Some(self.bot_characters[bot % self.bot_characters.len()]);
         }
         if fighter.character.is_none() && !map.characters.models.is_empty() {
             let models = map.characters.models.len();
@@ -1680,7 +1713,8 @@ impl Match {
         self.hammer_effects.clear();
         self.body_gibs.clear();
         self.drops.clear();
-        self.outgoing_damage = None;
+        self.damage_flash = DamageFlash::default();
+        self.blood_hits.clear();
         self.decals = decals::Marks::default();
         self.ballistics = ballistics::Effects::default();
         self.shock = shock::Shots::default();
@@ -1965,12 +1999,6 @@ impl Match {
         if let Some(wave) = &map.match_announcer[index] {
             sounds.announce(wave.clone());
         }
-    }
-
-    pub fn damage_notice(&self) -> Option<(u16, u16, f32)> {
-        let hit = self.outgoing_damage.as_ref()?;
-        let age = self.time - hit.at;
-        (age < 0.9).then_some((hit.health, hit.armor, age))
     }
 
     pub fn bio_charging(&self, owner: usize) -> bool {
@@ -2310,6 +2338,7 @@ impl Match {
                 self.apply_hit(
                     map,
                     Hit {
+                        point: None,
                         kind: HitKind::Impact,
                         victim: 0,
                         owner: Some(0),
@@ -2350,6 +2379,9 @@ impl Match {
         }
         let before = self.remaining();
         self.time += dt;
+        self.damage_flash.advance(dt);
+        self.blood_hits
+            .retain(|hit| self.time - hit.born < map.blood.duration());
         let remaining = self.remaining();
         if remaining < before && !self.overtime {
             if let Some((index, _)) = crate::props::COUNTDOWN_SECONDS
@@ -2605,6 +2637,7 @@ impl Match {
                 );
                 if fall > 0 {
                     hits.push(Hit {
+                        point: None,
                         kind: HitKind::Impact,
                         bypass_armor: false,
                         victim: id,
@@ -2664,6 +2697,7 @@ impl Match {
             }
             if fighter.walker.position.2 < self.kill_z {
                 hits.push(Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     bypass_armor: false,
                     victim: id,
@@ -2680,13 +2714,14 @@ impl Match {
                 .step(map, center, eye, self.time, id == 0, &mut sounds)
             {
                 Some(impact @ (Impact::Splash(_) | Impact::Drown(_))) => {
-                    let (damage, bypass_armor) = match impact {
-                        Impact::Splash(damage) => (damage, false),
-                        Impact::Drown(damage) => (damage, true),
+                    let (damage, bypass_armor, kind) = match impact {
+                        Impact::Splash(damage) => (damage, false, HitKind::Corroded),
+                        Impact::Drown(damage) => (damage, true, HitKind::Drowned),
                         Impact::Heal(_) => unreachable!(),
                     };
                     hits.push(Hit {
-                        kind: HitKind::Impact,
+                        point: None,
+                        kind,
                         victim: id,
                         owner: None,
                         damage,
@@ -3313,6 +3348,7 @@ impl Match {
                 forward * (f32::from(damage) * 3.4)
             };
             hits.push(Hit {
+                point: Some(start + delta * at),
                 kind: HitKind::Hammer,
                 bypass_armor: false,
                 victim,
@@ -3328,6 +3364,7 @@ impl Match {
                 .walker
                 .apply_self_damage_momentum(momentum, map.collision.profile);
             hits.push(Hit {
+                point: None,
                 kind: HitKind::Impact,
                 bypass_armor: false,
                 victim: id,
@@ -3811,6 +3848,7 @@ impl Match {
                     let headshot = weapon == Weapon::Sniper
                         && point.2 - self.fighters[victim].walker.position.2 > 0.62 * PLAYER_HEIGHT;
                     hits.push(Hit {
+                        point: Some(point),
                         kind: if headshot {
                             HitKind::Headshot
                         } else if bullet.is_some() {
@@ -3951,6 +3989,7 @@ impl Match {
                 let damage = (PulseBeam::DAMAGE_PER_SECOND * duration) as u16 * boost;
                 if damage > 0 {
                     hits.push(Hit {
+                        point: None,
                         kind: HitKind::Impact,
                         victim,
                         owner: Some(id),
@@ -4027,6 +4066,7 @@ impl Match {
                 blast.hit_player(&map.collision, fighter.walker.position)
             {
                 hits.push(Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     owner: Some(owner),
                     victim,
@@ -4554,12 +4594,15 @@ impl Match {
                     });
                 }
                 hits.push(Hit {
+                    point: Some(position),
                     kind: if ordnance::projectile_headshot(
                         payload.kind,
                         position,
                         self.fighters[victim].walker.position,
                     ) {
                         HitKind::Headshot
+                    } else if payload.kind.bio() {
+                        HitKind::Corroded
                     } else {
                         HitKind::Impact
                     },
@@ -4717,7 +4760,12 @@ impl Match {
                     blast.hit_player(&map.collision, fighter.walker.position)
                 {
                     hits.push(Hit {
-                        kind: HitKind::Impact,
+                        point: None,
+                        kind: if payload.kind.bio() {
+                            HitKind::Corroded
+                        } else {
+                            HitKind::Impact
+                        },
                         bypass_armor: false,
                         victim,
                         owner: Some(owner),
@@ -4813,6 +4861,7 @@ impl Match {
                     wave.struck[victim] = true;
                     if damage > 0 {
                         hits.push(Hit {
+                            point: None,
                             kind: HitKind::Impact,
                             bypass_armor: false,
                             victim,
@@ -4913,7 +4962,6 @@ impl Match {
             return;
         }
         let health_before = victim.health;
-        let armor_before = victim.armor.iter().sum::<u16>();
         let (damage, shield) = if hit.bypass_armor {
             (hit.damage, false)
         } else {
@@ -4929,24 +4977,6 @@ impl Match {
             );
         }
         victim.health = victim.health.saturating_sub(damage);
-        if hit.owner == Some(0) && hit.victim != 0 {
-            let health = health_before - victim.health;
-            let armor = armor_before - victim.armor.iter().sum::<u16>();
-            if health > 0 || armor > 0 {
-                let readout = self
-                    .outgoing_damage
-                    .get_or_insert_with(DamageReadout::default);
-                if readout.target != hit.victim || self.time - readout.at > 0.28 {
-                    *readout = DamageReadout {
-                        target: hit.victim,
-                        ..DamageReadout::default()
-                    };
-                }
-                readout.health = readout.health.saturating_add(health);
-                readout.armor = readout.armor.saturating_add(armor);
-                readout.at = self.time;
-            }
-        }
         victim.walker.add_velocity(hit.impulse);
         if let Some(owner) = hit.owner.filter(|&owner| owner != hit.victim)
             && hit.impulse.dot(hit.impulse) > 0.0
@@ -4955,6 +4985,66 @@ impl Match {
         }
         if damage == 0 {
             return;
+        }
+        if hit.damage != u16::MAX {
+            let kind = match hit.kind {
+                HitKind::Corroded => FlashKind::Corroded,
+                HitKind::Drowned => FlashKind::Drowned,
+                _ => FlashKind::Damage,
+            };
+            if hit.victim == 0 {
+                self.damage_flash.hit(damage, kind);
+            }
+            if (hit.owner.is_some() || cannon)
+                && !matches!(hit.kind, HitKind::Corroded | HitKind::Drowned)
+            {
+                let center = victim.walker.position;
+                let impulse = hit.impulse;
+                let direction = if impulse.dot(impulse) > 0.001 {
+                    unit(Vec3(
+                        impulse.0,
+                        impulse.1,
+                        if impulse.2 > 0.0 {
+                            impulse.2 * 0.5
+                        } else {
+                            impulse.2
+                        },
+                    ))
+                } else {
+                    Vec3(1.0, 0.0, 0.0)
+                };
+                let point = hit.point.unwrap_or(center - direction * PLAYER_RADIUS);
+                let mut outward = unit(point - center);
+                outward.2 *= 0.5;
+                let origin = point + outward * (0.2 * PLAYER_RADIUS);
+                let directional = matches!(hit.kind, HitKind::Shot | HitKind::Headshot);
+                if directional
+                    && self.show_decals
+                    && !map.blood.splats.is_empty()
+                    && let Some((wall, normal)) =
+                        map.collision.ray_surface(origin, direction * 300.0)
+                {
+                    let index =
+                        (self.time.to_bits() as usize ^ hit.victim) % map.blood.splats.len();
+                    self.decals.project(
+                        &map.faces,
+                        wall,
+                        normal,
+                        &map.blood.splats[index],
+                        map.blood.splat_scale,
+                        self.time + map.blood.splat_lifetime,
+                    );
+                }
+                self.blood_hits.push(BloodHit {
+                    origin,
+                    direction: if directional {
+                        direction
+                    } else {
+                        Vec3(1.0, 0.0, 0.0)
+                    },
+                    born: self.time,
+                });
+            }
         }
         let since_pain = self.time - victim.hurt_at;
         victim.hurt_at = self.time;
@@ -6641,6 +6731,34 @@ fn allied(a: Option<usize>, b: Option<usize>) -> bool {
     a.is_some() && a == b
 }
 
+fn shuffle_characters(
+    characters: &crate::props::characters::Characters,
+    mut seed: u32,
+) -> Vec<usize> {
+    let mut models = vec![Vec::new(); characters.models.len()];
+    for (index, character) in characters.roster.iter().enumerate().skip(1) {
+        models[character.model].push(index);
+    }
+    // Draw one face from each model before repeating a model.
+    let mut order = (0..models.len()).collect::<Vec<_>>();
+    shuffle(&mut order, &mut seed);
+    for group in &mut models {
+        shuffle(group, &mut seed);
+    }
+    let mut pool = Vec::new();
+    while models.iter().any(|group| !group.is_empty()) {
+        pool.extend(order.iter().filter_map(|&model| models[model].pop()));
+    }
+    pool
+}
+
+fn shuffle<T>(items: &mut [T], seed: &mut u32) {
+    for index in (1..items.len()).rev() {
+        ballistics::jitter(seed);
+        items.swap(index, (*seed >> 16) as usize % (index + 1));
+    }
+}
+
 fn usable_start(map: &Map, index: usize) -> Option<Vec3> {
     let start = map.starts[index];
     let walker = Walker::spawn(&map.collision, start.position);
@@ -7102,6 +7220,7 @@ mod tests {
         game.fighters[1].walker.position = Vec3(100.0, 0.0, 39.2);
         let mut sounds = SoundEvents::default();
         let hit = |kind, damage| Hit {
+            point: None,
             kind,
             victim: 1,
             owner: Some(0),
@@ -7159,6 +7278,7 @@ mod tests {
         );
         game.time = 2.0;
         let hit = |victim| Hit {
+            point: None,
             kind: HitKind::Impact,
             victim,
             owner: Some(1 - victim),
@@ -7536,6 +7656,7 @@ mod tests {
         game.apply_hit(
             &map,
             Hit {
+                point: None,
                 kind: HitKind::Impact,
                 victim: 0,
                 owner: None,
@@ -7768,6 +7889,7 @@ mod tests {
             game.apply_hit(
                 &map,
                 Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     victim: 1,
                     owner: Some(0),
@@ -7936,6 +8058,7 @@ mod tests {
             game.apply_hit(
                 &map,
                 Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     victim: 1,
                     owner: Some(0),
@@ -8562,6 +8685,7 @@ mod tests {
         let mut sounds = SoundEvents::default();
         game.time = 2.0;
         let hit = |victim| Hit {
+            point: None,
             kind: HitKind::Impact,
             victim,
             owner: Some(0),
@@ -8974,6 +9098,7 @@ mod tests {
                     game.apply_hit(
                         &map,
                         Hit {
+                            point: None,
                             kind: HitKind::Impact,
                             bypass_armor: false,
                             victim: 0,
@@ -9628,28 +9753,73 @@ mod tests {
 
     #[test]
     #[ignore = "requires local GOTY assets"]
-    fn damage_readout_counts_actual_health_and_armor_loss() {
-        let (map, mut game) = flight_fixture();
+    fn blood_and_view_flash_follow_actual_hit_damage() {
+        let (mut map, mut game) = flight_fixture();
         game.time = 2.0;
         let mut sounds = SoundEvents::default();
-        let hit = |owner, damage| Hit {
-            kind: HitKind::Impact,
-            owner,
+        map.faces.clear();
+        game.fighters[1].walker.position = Vec3(165.0, 0.0, 39.2);
+        game.fighters[1].yaw = std::f32::consts::PI;
+        game.fighters[1].body_yaw = std::f32::consts::PI;
+        game.fighters[1].snapshot_body();
+        game.fighters[0].weapon = Weapon::Shock;
+        let impact = game.fighters[1].walker.position + Vec3(-PLAYER_RADIUS, 0.0, 8.0);
+        let hit = Hit {
+            point: Some(impact),
+            kind: HitKind::Shot,
+            owner: Some(0),
             victim: 1,
-            damage,
+            damage: 20,
             bypass_armor: false,
-            impulse: Vec3::default(),
+            impulse: Vec3(12.0, 0.0, 0.0),
         };
+        assert!(!map.blood.frames.is_empty() && !map.blood.drops.is_empty());
+        assert!(map.blood.puff.is_some() && !map.blood.splats.is_empty());
         game.fighters[1].armor[0] = 15;
-        game.apply_hit(&map, hit(Some(0), 20), &mut sounds);
-        let (health, armor, _) = game.damage_notice().unwrap();
-        assert_eq!((health, armor), (5, 15));
-        game.apply_hit(&map, hit(None, 3), &mut sounds);
-        assert_eq!(game.damage_notice(), Some((5, 15, 0.0)));
-        game.apply_hit(&map, hit(Some(0), 130), &mut sounds);
-        assert_eq!(game.damage_notice(), Some((97, 15, 0.0)));
-        game.time += 1.0;
-        assert!(game.damage_notice().is_none());
+        game.apply_hit(&map, hit, &mut sounds);
+        assert_eq!(game.fighters[1].health, 95);
+        assert_eq!(game.fighters[1].armor[0], 0);
+        assert_eq!(game.blood_hits.len(), 1);
+        assert!(game.blood_hits[0].origin.0 < impact.0);
+        assert_eq!(game.damage_flash.view().0, 1.0);
+        game.time += 0.085;
+        let camera = Camera {
+            position: Vec3(10.0, -45.0, 61.0),
+            yaw: 0.28,
+            pitch: -0.06,
+        };
+        let mut frame = crate::render::Frame::new();
+        frame.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
+        let with_blood = frame.pixels.clone();
+        game.blood_hits.clear();
+        frame.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
+        assert_ne!(with_blood, frame.pixels);
+
+        game.apply_hit(
+            &map,
+            Hit {
+                victim: 0,
+                owner: Some(1),
+                point: None,
+                damage: 40,
+                ..hit
+            },
+            &mut sounds,
+        );
+        game.damage_flash.advance(0.05);
+        let (gain, fog) = game.damage_flash.view();
+        assert!((gain - 0.62).abs() < 0.001);
+        assert!((fog.0 - 0.53).abs() < 0.001 && fog.0 > fog.1 * 5.0);
+        let neutral = frame.pixels[20 * frame.width + 20];
+        frame.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
+        let flashed = frame.pixels[20 * frame.width + 20];
+        assert!((flashed >> 16) > (neutral >> 16));
+        for _ in 0..80 {
+            game.damage_flash.advance(0.05);
+        }
+        let (gain, fog) = game.damage_flash.view();
+        assert_eq!(gain, 1.0);
+        assert_eq!(fog.dot(fog), 0.0);
     }
 
     #[test]
@@ -9682,6 +9852,7 @@ mod tests {
         game.fighters[0].weapon = Weapon::Hammer;
         assert!(DroppedWeapon::from_fighter(&map, &game.fighters[0], game.time).is_none());
         let kill = || Hit {
+            point: None,
             kind: HitKind::Impact,
             owner: Some(0),
             victim: 1,
@@ -9705,6 +9876,76 @@ mod tests {
         map.props[0].visible = false;
         game.restore_map(&mut map);
         assert!(map.props[0].visible);
+    }
+
+    #[test]
+    #[ignore = "requires the installed weapon and character packages"]
+    fn armed_bots_draw_stock_weapon_models_and_choose_varied_rosters() {
+        let (mut map, mut game) = flight_fixture();
+        assert!(
+            Weapon::ALL
+                .into_iter()
+                .all(|weapon| !map.arsenal[&weapon].held.is_empty()),
+            "missing third-person weapon: {:?}",
+            Weapon::ALL
+                .into_iter()
+                .find(|weapon| map.arsenal[weapon].held.is_empty())
+        );
+        let first = shuffle_characters(&map.characters, 1928);
+        let second = shuffle_characters(&map.characters, 24227);
+        assert_ne!(first, second);
+        let models = first
+            .iter()
+            .take(map.characters.models.len())
+            .map(|&id| map.characters.roster[id].model)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(models.len(), map.characters.models.len());
+        assert_eq!(
+            first
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            map.characters.roster.len() - 1
+        );
+        for model in &map.characters.models {
+            let pose = model.idle.sample(0.0).unwrap();
+            assert!(
+                pose.current.last().is_some_and(|face| face.flags & 1 != 0),
+                "missing animation attachment"
+            );
+        }
+
+        map.faces.clear();
+        let bot = &mut game.fighters[1];
+        bot.walker.position = Vec3(260.0, 0.0, 39.2);
+        bot.yaw = std::f32::consts::PI;
+        bot.body_yaw = bot.yaw;
+        bot.snapshot_body();
+        bot.weapon = Weapon::Enforcer;
+        game.time = 3.0;
+        game.fighters[0].weapon = Weapon::Shock;
+        let camera = Camera {
+            position: Vec3(120.0, -100.0, 58.0),
+            yaw: 0.62,
+            pitch: -0.1,
+        };
+        let mut armed = crate::render::Frame::new();
+        armed.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
+        assert!(!map.arsenal[&Weapon::Enforcer].held_two_handed);
+        assert!(map.arsenal[&Weapon::Shock].held_two_handed);
+        map.arsenal.get_mut(&Weapon::Enforcer).unwrap().held.clear();
+        let mut unarmed = crate::render::Frame::new();
+        unarmed.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
+        assert!(
+            armed
+                .pixels
+                .iter()
+                .zip(&unarmed.pixels)
+                .filter(|(a, b)| a != b)
+                .count()
+                > 45
+        );
     }
 
     #[test]
@@ -10191,6 +10432,7 @@ mod tests {
         game.apply_hit(
             &map,
             Hit {
+                point: None,
                 kind: HitKind::Impact,
                 bypass_armor: false,
                 victim: 0,
@@ -10261,6 +10503,7 @@ mod tests {
             game.apply_hit(
                 &map,
                 Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     bypass_armor: false,
                     victim,
@@ -10276,6 +10519,7 @@ mod tests {
             game.apply_hit(
                 &map,
                 Hit {
+                    point: None,
                     kind: HitKind::Impact,
                     bypass_armor: false,
                     victim,
@@ -11636,6 +11880,7 @@ mod tests {
         game.apply_hit(
             &map,
             Hit {
+                point: None,
                 kind: HitKind::Impact,
                 victim: 0,
                 owner: Some(1),
@@ -11795,6 +12040,7 @@ mod tests {
         game.time = 2.0;
         let mut sounds = SoundEvents::default();
         let hit = |victim, owner| Hit {
+            point: None,
             kind: HitKind::Impact,
             bypass_armor: false,
             victim,

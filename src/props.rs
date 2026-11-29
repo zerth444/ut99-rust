@@ -77,6 +77,9 @@ struct Appearance {
     draw_type: u8,
     mesh: Option<Object>,
     player_mesh: Option<Object>,
+    held_mesh: Option<Object>,
+    held_scale: Option<f32>,
+    mass: Option<f32>,
     status_icon: Option<Object>,
     player_offset: Option<Vec3>,
     player_scale: Option<f32>,
@@ -120,6 +123,9 @@ struct VisualProperties {
     draw_type: Option<u8>,
     mesh: Option<i32>,
     player_mesh: Option<i32>,
+    held_mesh: Option<i32>,
+    held_scale: Option<f32>,
+    mass: Option<f32>,
     status_icon: Option<i32>,
     player_offset: Option<Vec3>,
     player_scale: Option<f32>,
@@ -167,6 +173,9 @@ impl VisualProperties {
             draw_type: None,
             mesh: None,
             player_mesh: None,
+            held_mesh: None,
+            held_scale: None,
+            mass: None,
             status_icon: None,
             player_offset: None,
             player_scale: None,
@@ -213,6 +222,9 @@ impl VisualProperties {
                 "DrawType" => props_out.draw_type = Some(value.byte()?),
                 "Mesh" => props_out.mesh = Some(value.compact()?),
                 "PlayerViewMesh" => props_out.player_mesh = Some(value.compact()?),
+                "ThirdPersonMesh" => props_out.held_mesh = Some(value.compact()?),
+                "ThirdPersonScale" => props_out.held_scale = Some(value.f32()?),
+                "Mass" => props_out.mass = Some(value.f32()?),
                 "StatusIcon" => props_out.status_icon = Some(value.compact()?),
                 "PlayerViewOffset" => props_out.player_offset = Some(Vec3::read(&mut value)?),
                 "PlayerViewScale" => props_out.player_scale = Some(value.f32()?),
@@ -277,6 +289,7 @@ impl VisualProperties {
         }
         for (slot, value) in [
             (&mut parent.player_mesh, self.player_mesh),
+            (&mut parent.held_mesh, self.held_mesh),
             (&mut parent.status_icon, self.status_icon),
             (&mut parent.fire_sound, self.fire_sound),
             (&mut parent.alt_sound, self.alt_sound),
@@ -318,6 +331,8 @@ impl VisualProperties {
         parent.fire_offset = self.fire_offset.or(parent.fire_offset);
         parent.player_offset = self.player_offset.or(parent.player_offset);
         parent.player_scale = self.player_scale.or(parent.player_scale);
+        parent.held_scale = self.held_scale.or(parent.held_scale);
+        parent.mass = self.mass.or(parent.mass);
         parent.bob_damping = self.bob_damping.or(parent.bob_damping);
         parent.pickup_ammo = self.pickup_ammo.or(parent.pickup_ammo);
         parent.ammo_amount = self.ammo_amount.or(parent.ammo_amount);
@@ -462,6 +477,7 @@ pub struct Scene {
     pub player_idle: Motion,
     pub player_clips: ActorClips,
     pub player_gibs: [Option<crate::game::deathmatch::dm_training::gibs::Art>; GIB_FAMILIES],
+    pub blood: crate::game::feedback::BloodArt,
     pub player_gib_sound: Option<Arc<Wave>>,
     pub characters: characters::Characters,
     pub ordnance: ordnance::Arsenal,
@@ -1072,6 +1088,7 @@ pub fn load(
         let ammo = appearance(&mut assets, &mut class_cache, visual.ammo_class);
         let mut weapon_assets = WeaponAssets {
             bob_damping: visual.bob_damping,
+            held_two_handed: visual.mass.unwrap_or(100.0) >= 20.0,
             pickup_ammo: visual.pickup_ammo,
             max_ammo: ammo.max_ammo,
             status_icon: visual
@@ -1082,6 +1099,27 @@ pub fn load(
             alternate: cached_wave(&assets, &mut waves, visual.alt_sound),
             ..Default::default()
         };
+        if let Some(object) = visual.held_mesh {
+            let (package, export) = assets.object(object);
+            if let Ok(mesh) = Mesh::read(package, export) {
+                let art = Appearance {
+                    scale: visual.held_scale.unwrap_or(1.0),
+                    ..visual
+                };
+                let idle = mesh
+                    .sequence(&["Still", "Idle"])
+                    .map_or(0, |sequence| sequence.start);
+                let vertices =
+                    effect_vertices(&mesh, mesh.frame(idle).unwrap_or_default(), art.scale);
+                weapon_assets.held =
+                    mesh_faces(&mut assets, &mut textures, object, art, &mesh, &vertices);
+                weapon_assets.held_fire = [
+                    &["Shoot", "Fire", "Fire1"][..],
+                    &["Shot2", "AltFire", "Fire2", "Shoot"][..],
+                ]
+                .map(|names| effect_motion(&mut assets, &mut textures, object, art, &mesh, names));
+            }
+        }
         if weapon == Weapon::Translocator {
             weapon_assets.translocator = read_translocator(
                 &mut assets,
@@ -1619,6 +1657,7 @@ pub fn load(
         let object = find_export(&assets, "botpack", name, "Texture")?;
         cached_texture(&assets, &mut textures, object)
     });
+    let blood = blood_art(&mut assets, &mut class_cache, &mut textures);
     Ok(Scene {
         props,
         arsenal,
@@ -1632,6 +1671,7 @@ pub fn load(
         player_idle,
         player_clips,
         player_gibs,
+        blood,
         player_gib_sound,
         characters,
         ordnance,
@@ -1745,6 +1785,16 @@ fn player_animations(
         land: clip("LandSmFr"),
         hurt: clip("GutHit"),
         swim: clip("SwimSm"),
+        heavy: crate::game::HeavyClips {
+            idle: clip("Breath1L"),
+            walk: clip("WalkLg"),
+            run: clip("RunLg"),
+            fire_run: clip("RunLgFr"),
+            fire: clip("StillLgFr"),
+            air: clip("JumpLgFr"),
+            land: clip("LandLgFr"),
+            swim: clip("SwimLg"),
+        },
     };
     (deaths, idle, clips)
 }
@@ -2063,7 +2113,26 @@ fn effect_motion(
             .map(|frame| {
                 let vertices =
                     effect_vertices(mesh, mesh.frame(frame).unwrap_or_default(), visual.scale);
-                mesh_faces(assets, textures, object, visual, mesh, &vertices)
+                let mut faces = mesh_faces(assets, textures, object, visual, mesh, &vertices);
+                if let Some(indices) = mesh.attachment
+                    && let [Some(a), Some(b), Some(c)] = indices.map(|id| vertices.get(id).copied())
+                {
+                    faces.push(Face {
+                        vertices: vec![a, b, c],
+                        mesh_triangle: Some(mesh.triangles.len()),
+                        normal: (b - a).cross(c - a),
+                        color: [0.0; 3],
+                        flags: 1,
+                        sky: false,
+                        texture: None,
+                        lightmap: None,
+                        origin: a,
+                        u_axis: Vec3::default(),
+                        v_axis: Vec3::default(),
+                        pan: [0.0; 2],
+                    });
+                }
+                faces
             })
             .collect(),
     }
@@ -2528,6 +2597,79 @@ fn deathmatch_training(
         nali_death_sound,
         gibs,
     })
+}
+
+fn blood_art(
+    assets: &mut Assets<'_>,
+    classes: &mut HashMap<Object, Appearance>,
+    textures: &mut HashMap<Object, Option<Arc<Texture>>>,
+) -> crate::game::feedback::BloodArt {
+    let mut art = crate::game::feedback::BloodArt::default();
+    let class = find_export(assets, "botpack", "UT_BloodBurst", "Class");
+    let burst = appearance(assets, classes, class);
+    if let Some(object) = burst.mesh {
+        let (package, export) = assets.object(object);
+        if let Ok(mesh) = Mesh::read(package, export)
+            && let Some(seq) = mesh.sequence(&["Burst"])
+        {
+            art.rate = seq.rate;
+            art.frames = (seq.start..seq.end)
+                .map(|frame| {
+                    effect_vertices(&mesh, mesh.frame(frame).unwrap_or_default(), burst.scale)
+                })
+                .collect();
+        }
+    }
+    art.drops = burst
+        .multiskins
+        .into_iter()
+        .flatten()
+        .filter_map(|id| cached_texture(assets, textures, id))
+        .collect();
+    if art.drops.is_empty() {
+        art.drops = ["BD3", "BD4", "BD6", "BD9", "BD10"]
+            .into_iter()
+            .filter_map(|name| {
+                let id = find_export(assets, "botpack", name, "Texture")?;
+                cached_texture(assets, textures, id)
+            })
+            .collect();
+    }
+    let puff = appearance(
+        assets,
+        classes,
+        find_export(assets, "botpack", "UT_BloodPuff", "Class"),
+    );
+    art.puff = puff
+        .texture
+        .and_then(|id| cached_texture(assets, textures, id));
+    art.puff_scale = puff.scale;
+    art.puff_lifetime = puff.lifetime.filter(|&time| time > 0.0).unwrap_or(0.35);
+    let class = find_export(assets, "botpack", "BloodSplat", "Class");
+    let splat = appearance(assets, classes, class);
+    art.splat_scale = splat.scale;
+    art.splat_lifetime = splat.lifetime.filter(|&time| time > 0.0).unwrap_or(18.0);
+    if let Some(class) = class {
+        let (package, export) = assets.object(class);
+        let mut refs = Vec::new();
+        if let Ok(mut props) = class_properties(package, export) {
+            while let Ok(Some((name, mut value))) = props.next() {
+                if name.eq_ignore_ascii_case("Splats")
+                    && let Ok(reference) = value.compact()
+                {
+                    refs.push(reference);
+                }
+            }
+        }
+        art.splats = refs
+            .into_iter()
+            .filter_map(|reference| {
+                let object = assets.resolve(class.package, reference)?;
+                cached_texture(assets, textures, object)
+            })
+            .collect();
+    }
+    art
 }
 
 fn player_gibs(
@@ -3413,6 +3555,7 @@ struct Mesh {
     scale: Vec3,
     origin: Vec3,
     rotation: Vec3,
+    attachment: Option<[usize; 3]>,
 }
 
 impl Mesh {
@@ -3518,9 +3661,13 @@ impl Mesh {
         if package.version >= 66 {
             skip_array(&mut reader, 4)?;
         }
-        if kind == Some("LodMesh") {
-            triangles = read_lod(&mut reader)?;
-        }
+        let attachment = if kind == Some("LodMesh") {
+            let (lod, attachment) = read_lod(&mut reader)?;
+            triangles = lod;
+            attachment
+        } else {
+            None
+        };
         if frame_vertices == 0 || frame_vertices > vertices.len() {
             return Err(invalid("Incomplete mesh frame"));
         }
@@ -3534,11 +3681,12 @@ impl Mesh {
             scale,
             origin,
             rotation,
+            attachment,
         })
     }
 }
 
-fn read_lod(reader: &mut Reader<'_>) -> io::Result<Vec<Triangle>> {
+fn read_lod(reader: &mut Reader<'_>) -> io::Result<(Vec<Triangle>, Option<[usize; 3]>)> {
     skip_array(reader, 2)?; // Collapse points.
     skip_array(reader, 2)?; // Face levels.
     let mut faces = Vec::new();
@@ -3559,10 +3707,22 @@ fn read_lod(reader: &mut Reader<'_>) -> io::Result<Vec<Triangle>> {
     for _ in 0..reader.count(8)? {
         materials.push((reader.u32()?, reader.u32()? as usize));
     }
-    skip_array(reader, 8)?; // Special attachment faces.
+    let count = reader.count(8)?;
+    let attachment = if count > 0 {
+        let indices = [
+            reader.u16()? as usize,
+            reader.u16()? as usize,
+            reader.u16()? as usize,
+        ];
+        reader.take(2 + (count - 1) * 8)?;
+        Some(indices)
+    } else {
+        None
+    };
     reader.u32()?; // Model vertex count.
     let special = reader.u32()? as usize;
-    Ok(faces
+    let attachment = attachment.filter(|indices| indices.iter().all(|&index| index < special));
+    let triangles = faces
         .into_iter()
         .filter_map(|(ids, material)| {
             let [Some(a), Some(b), Some(c)] = ids.map(|id| wedges.get(id).copied()) else {
@@ -3576,7 +3736,8 @@ fn read_lod(reader: &mut Reader<'_>) -> io::Result<Vec<Triangle>> {
                 texture,
             })
         })
-        .collect())
+        .collect();
+    Ok((triangles, attachment))
 }
 
 fn skip_array(reader: &mut Reader<'_>, width: usize) -> io::Result<()> {

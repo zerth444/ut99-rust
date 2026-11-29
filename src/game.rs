@@ -9,6 +9,7 @@ pub mod ballistics;
 mod cheats;
 pub mod deathmatch;
 pub mod decals;
+pub(crate) mod feedback;
 mod liquid;
 pub mod ordnance;
 pub mod shock;
@@ -154,6 +155,9 @@ impl Weapon {
 pub struct WeaponAssets {
     pub(crate) bob_damping: Option<f32>,
     pub view: Vec<Face>,
+    pub(crate) held: Vec<Face>,
+    pub(crate) held_fire: [Motion; 2],
+    pub(crate) held_two_handed: bool,
     pub pickup_ammo: Option<u16>,
     pub max_ammo: Option<u16>,
     pub primary_motion: Motion,
@@ -382,6 +386,19 @@ pub struct ActorClips {
     pub air: Motion,
     pub land: Motion,
     pub hurt: Motion,
+    pub swim: Motion,
+    pub(crate) heavy: HeavyClips,
+}
+
+#[derive(Default)]
+pub(crate) struct HeavyClips {
+    pub idle: Motion,
+    pub walk: Motion,
+    pub run: Motion,
+    pub fire_run: Motion,
+    pub fire: Motion,
+    pub air: Motion,
+    pub land: Motion,
     pub swim: Motion,
 }
 
@@ -774,7 +791,7 @@ pub struct Practice {
     rocket_fired: Option<(u8, f32)>,
     walking_since: Option<f32>,
     hit_taken: u16,
-    pub hit_flash_until: f32,
+    pub(crate) damage_flash: feedback::DamageFlash,
     pub shield_flash_until: f32,
     shield_hit_pending: bool,
     last_pain: f32,
@@ -845,7 +862,7 @@ impl Practice {
             rocket_fired: None,
             walking_since: None,
             hit_taken: 0,
-            hit_flash_until: 0.0,
+            damage_flash: feedback::DamageFlash::default(),
             shield_flash_until: 0.0,
             shield_hit_pending: false,
             last_pain: -1.0,
@@ -903,7 +920,7 @@ impl Practice {
         self.rocket_fired = None;
         self.walking_since = None;
         self.hit_taken = 0;
-        self.hit_flash_until = self.time;
+        self.damage_flash = feedback::DamageFlash::default();
         self.shield_flash_until = self.time;
         self.shield_hit_pending = false;
         self.last_pain = self.time - 1.0;
@@ -1464,6 +1481,7 @@ impl Practice {
         player: Option<&mut Walker>,
     ) -> SoundEvents {
         self.time += dt;
+        self.damage_flash.advance(dt);
         if self.weapon == Weapon::Bio
             && player
                 .as_deref()
@@ -2174,11 +2192,14 @@ impl Practice {
     }
 
     fn health_damage(&mut self, damage: u16) {
+        self.health_damage_with_flash(damage, feedback::FlashKind::Damage);
+    }
+
+    fn health_damage_with_flash(&mut self, damage: u16, kind: feedback::FlashKind) {
         if damage > 0 && !self.cheats.protects() {
             self.health = self.health.saturating_sub(damage);
             self.hit_taken = self.hit_taken.saturating_add(damage);
-            self.hit_flash_until = self.time + 0.20;
-            self.notice(format!("DAMAGE -{damage}"));
+            self.damage_flash.hit(damage, kind);
         }
     }
 
@@ -2188,7 +2209,9 @@ impl Practice {
         }
         match self.liquid.step(map, center, eye, self.time, true, sounds) {
             Some(liquid::Impact::Splash(damage)) => self.splash_damage(damage),
-            Some(liquid::Impact::Drown(damage)) => self.health_damage(damage),
+            Some(liquid::Impact::Drown(damage)) => {
+                self.health_damage_with_flash(damage, feedback::FlashKind::Drowned)
+            }
             Some(liquid::Impact::Heal(amount)) if self.health < 100 => {
                 self.health = self.health.saturating_add(amount).min(100);
             }
@@ -3285,7 +3308,8 @@ mod tests {
         game.splash_damage(27);
         assert!(game.pain_sound(&map).is_some());
         assert!(game.pain_sound(&map).is_none());
-        assert!(game.hit_flash_until > game.time);
+        game.damage_flash.advance(0.01);
+        assert!(game.damage_flash.view().0 < 1.0);
         game.splash_damage(1000);
         assert!(
             game.begin_death(walker.position, camera.yaw, &map)
