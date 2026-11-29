@@ -560,12 +560,9 @@ impl Objectives {
                 FlagState::Held(id) => {
                     let (point, yaw) = fighters[id].body_transform(blend);
                     let forward = Vec3(yaw.cos(), yaw.sin(), 0.0);
-                    let right = Vec3(-forward.1, forward.0, 0.0);
-                    (
-                        point - forward * 33.0 + right * 12.0 + Vec3(0.0, 0.0, 26.0),
-                        yaw + std::f32::consts::PI,
-                        false,
-                    )
+                    // The pflag shaft already sits 24 units forward in mesh space.
+                    // Keep its authored angle as the carrier turns.
+                    (point - forward * 28.0 + Vec3(0.0, 0.0, 20.0), yaw, false)
                 }
             })
         })

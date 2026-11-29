@@ -50,7 +50,8 @@ impl DamageFlash {
     }
 
     pub(crate) fn view(&self) -> (f32, Vec3) {
-        (1.0 - self.darken, self.fog)
+        // UE1's EndFlash doubles the scale and clamps it before compositing.
+        ((2.0 * (1.0 - self.darken)).clamp(0.0, 1.0), self.fog)
     }
 }
 

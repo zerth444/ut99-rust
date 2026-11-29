@@ -41,6 +41,8 @@ pub use objectives::Mode;
 pub use timestep::Timestep;
 
 const RESPAWN_DELAY: f32 = 1.25;
+const ENFORCER_OFFHAND_DELAY: f32 = 0.20;
+const ENFORCER_TWEEN: f32 = 0.05;
 const SPAWN_PROTECTION: f32 = 0.75;
 const ENVIRONMENT_CREDIT_WINDOW: f32 = 3.0;
 
@@ -122,6 +124,7 @@ pub struct Fighter {
     enforcer_windup: Option<f32>,
     enforcer_next_hand: usize,
     enforcer_hands: [(f32, bool); 2],
+    dual_alt_started: Option<f32>,
     enforcer_recover: Option<f32>,
     hammer_charge: Option<f32>,
     pulse: Option<(bool, f32)>,
@@ -206,6 +209,7 @@ impl Fighter {
             enforcer_windup: None,
             enforcer_next_hand: 0,
             enforcer_hands: [(f32::NEG_INFINITY, false); 2],
+            dual_alt_started: None,
             enforcer_recover: None,
             hammer_charge: None,
             pulse: None,
@@ -300,36 +304,88 @@ impl Fighter {
         self.enforcer_hands[hand]
     }
 
-    pub(crate) fn enforcer_hand_pose<'a>(
+    pub(crate) fn enforcer_hand_animation<'a>(
         &self,
         art: &'a WeaponAssets,
         hand: usize,
         time: f32,
-    ) -> Pose<'a> {
+    ) -> (Pose<'a>, Option<(Pose<'a>, f32)>) {
         let (fired, alternate) = self.enforcer_hands[hand];
-        self.enforcer_windup
-            .and_then(|since| art.attack_start.hold_pose(time - since))
-            .or_else(|| {
-                self.enforcer_recover
-                    .and_then(|since| art.attack_end.sample_toward(time - since, Some(&art.view)))
-            })
-            .or_else(|| {
-                let motion = art.fire_motion(Weapon::Enforcer, alternate);
-                if alternate && fired.is_finite() && self.enforcer_recover.is_none() {
-                    motion.hold_pose(time - fired)
-                } else {
-                    motion.sample(time - fired)
+        let idle = Pose {
+            current: &art.view,
+            next: &art.view,
+            fraction: 0.0,
+        };
+        let primary = |at| {
+            art.primary_motion
+                .sample_toward(at - fired, Some(&art.view))
+        };
+        let delay = hand as f32 * ENFORCER_OFFHAND_DELAY;
+        if let Some(started) = self.dual_alt_started {
+            let starts = started + delay;
+            let stops = self
+                .enforcer_recover
+                .filter(|&at| at >= started)
+                .map(|at| at + delay);
+            if let Some(stops) = stops
+                && time >= stops
+                && fired < stops
+            {
+                if alternate && fired >= starts {
+                    let source = art
+                        .alternate_motion
+                        .hold_pose(stops - fired)
+                        .unwrap_or(idle);
+                    let elapsed = time - stops;
+                    let target = art
+                        .attack_end
+                        .sample_toward(elapsed, Some(&art.view))
+                        .unwrap_or(idle);
+                    return enforcer_tween(source, target, elapsed);
                 }
-            })
-            .or_else(|| {
-                art.select_motion
-                    .sample_toward(time - self.selected_at, Some(&art.view))
-            })
-            .unwrap_or(Pose {
-                current: &art.view,
-                next: &art.view,
-                fraction: 0.0,
-            })
+                return (
+                    if alternate {
+                        idle
+                    } else {
+                        primary(time).unwrap_or(idle)
+                    },
+                    None,
+                );
+            }
+            if time >= starts && fired < starts {
+                let source = if alternate {
+                    idle
+                } else {
+                    primary(starts).unwrap_or(idle)
+                };
+                let elapsed = time - starts;
+                let target = art.attack_start.hold_pose(elapsed).unwrap_or(idle);
+                return enforcer_tween(source, target, elapsed);
+            }
+            if alternate {
+                return (
+                    if fired >= starts {
+                        art.alternate_motion.hold_pose(time - fired).unwrap_or(idle)
+                    } else {
+                        idle
+                    },
+                    None,
+                );
+            }
+        }
+        (
+            primary(time)
+                .or_else(|| {
+                    art.select_motion
+                        .sample_toward(time - self.selected_at, Some(&art.view))
+                })
+                .unwrap_or(idle),
+            None,
+        )
+    }
+
+    fn enforcer_hand_pose<'a>(&self, art: &'a WeaponAssets, hand: usize, time: f32) -> Pose<'a> {
+        self.enforcer_hand_animation(art, hand, time).0
     }
 
     pub(crate) fn weapon_pose<'a>(&self, art: &'a WeaponAssets, time: f32) -> Pose<'a> {
@@ -476,6 +532,7 @@ impl Fighter {
         self.enforcer_next_hand = 0;
         self.enforcer_hands = [(f32::NEG_INFINITY, false); 2];
         self.enforcer_accuracy = [0.4; 2];
+        self.dual_alt_started = None;
         self.enforcer_recover = None;
         self.hammer_charge = None;
         self.fired_at = f32::NEG_INFINITY;
@@ -726,6 +783,17 @@ impl Fighter {
         });
         Some((pose, previous))
     }
+}
+
+fn enforcer_tween<'a>(
+    from: Pose<'a>,
+    to: Pose<'a>,
+    elapsed: f32,
+) -> (Pose<'a>, Option<(Pose<'a>, f32)>) {
+    (
+        to,
+        (elapsed < ENFORCER_TWEEN).then_some((from, elapsed / ENFORCER_TWEEN)),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1123,6 +1191,8 @@ pub(crate) struct CombatAnnouncement {
 
 pub struct Match {
     pub(crate) teleports: crate::teleport::Bursts,
+    pub(crate) spawn_effects: crate::teleport::Bursts,
+    spawn_sounds: Vec<(usize, Vec3)>,
     cheats: Cheats,
     rated_roster: Option<RatedRoster>,
     bot_characters: Vec<usize>,
@@ -1248,6 +1318,8 @@ impl Match {
             body_gibs: Vec::new(),
             gib_seed: 0x4769_6273,
             teleports: crate::teleport::Bursts::default(),
+            spawn_effects: crate::teleport::Bursts::default(),
+            spawn_sounds: Vec::new(),
             drops: Vec::new(),
             damage_flash: DamageFlash::default(),
             blood_hits: Vec::new(),
@@ -1330,7 +1402,7 @@ impl Match {
         } else {
             self.choose_spawn(map, id, None)
         };
-        let mut fighter = self.spawn_at(map, spawn);
+        let mut fighter = self.spawn_at(map, spawn, id);
         fighter.team = self.team_for(id);
         if let Some(name) = id
             .checked_sub(1)
@@ -1381,10 +1453,16 @@ impl Match {
         }
     }
 
-    fn spawn_at(&mut self, map: &Map, start: usize) -> Fighter {
+    fn spawn_at(&mut self, map: &Map, start: usize, id: usize) -> Fighter {
         self.recent_spawns[start] = Some(self.spawn_sequence);
         self.spawn_sequence += 1;
         let mut fighter = Fighter::spawn(map, start, self.time);
+        if !map.objective_art.teleport_burst.frames.is_empty() {
+            let position = fighter.walker.position;
+            self.spawn_effects
+                .record_one((position, fighter.yaw), self.time);
+            self.spawn_sounds.push((id, position));
+        }
         if matches!(self.mode(), Mode::CaptureTheFlag | Mode::Domination)
             && map
                 .arsenal
@@ -1797,6 +1875,8 @@ impl Match {
 
     fn reset_round(&mut self, map: &mut Map) {
         self.teleports = crate::teleport::Bursts::default();
+        self.spawn_effects = crate::teleport::Bursts::default();
+        self.spawn_sounds.clear();
         self.cheats.flight = Flight::Walk;
         self.time = 0.0;
         self.scene_offset = 0.0;
@@ -2503,6 +2583,14 @@ impl Match {
             }
             return sounds;
         }
+        for (id, position) in self.spawn_sounds.drain(..) {
+            let sound = map.objective_art.teleport_sound.iter().cloned();
+            if id == 0 {
+                sounds.extend(sound);
+            } else {
+                sounds.extend_at(sound, position, CONTACT_SOUND_RADIUS, 1.0);
+            }
+        }
         let before = self.remaining();
         self.time += dt;
         self.damage_flash.advance(dt);
@@ -2630,7 +2718,7 @@ impl Match {
                 if self.time - fell >= RESPAWN_DELAY + extra {
                     let old = self.fighters[id].spawn;
                     let spawn = self.choose_spawn(map, id, Some(old));
-                    let mut respawned = self.spawn_at(map, spawn);
+                    let mut respawned = self.spawn_at(map, spawn, id);
                     respawned.character = self.fighters[id].character;
                     respawned.character_name = self.fighters[id].character_name.take();
                     respawned.score = self.fighters[id].score;
@@ -3593,6 +3681,9 @@ impl Match {
                 {
                     let duration = art.map_or(0.0, |art| art.attack_start.duration());
                     fighter.enforcer_recover = None;
+                    if dual {
+                        fighter.dual_alt_started = Some(self.time);
+                    }
                     if duration > 0.0 {
                         fighter.enforcer_windup = Some(self.time);
                         fighter.ready_at = self.time + duration;
@@ -3753,7 +3844,9 @@ impl Match {
         fighter.fired_units = units as u8;
         fighter.last_alt = alt;
         if weapon == Weapon::Enforcer {
-            fighter.enforcer_recover = None;
+            if !dual || alt {
+                fighter.enforcer_recover = None;
+            }
             if !alt {
                 fighter.enforcer_accuracy = [0.4; 2];
             }
@@ -3800,9 +3893,9 @@ impl Match {
             .unwrap_or(shot.interval);
         // The master schedules the other Enforcer 0.20 seconds into its fire state.
         let delay = if dual && fighter.enforcer_next_hand == 1 {
-            0.20
+            ENFORCER_OFFHAND_DELAY
         } else if dual && hand == 1 {
-            (interval - 0.20).max(1.0 / 120.0) + pause
+            (interval - ENFORCER_OFFHAND_DELAY).max(1.0 / 120.0) + pause
         } else {
             interval + pause
         };
@@ -9998,7 +10091,7 @@ mod tests {
         );
         game.damage_flash.advance(0.05);
         let (gain, fog) = game.damage_flash.view();
-        assert!((gain - 0.62).abs() < 0.001);
+        assert_eq!(gain, 1.0);
         assert!((fog.0 - 0.53).abs() < 0.001 && fog.0 > fog.1 * 5.0);
         let neutral = frame.pixels[20 * frame.width + 20];
         frame.draw_deathmatch(&map, &camera, &game, 65.0, 1.0, false);
@@ -10010,6 +10103,11 @@ mod tests {
         let (gain, fog) = game.damage_flash.view();
         assert_eq!(gain, 1.0);
         assert_eq!(fog.dot(fog), 0.0);
+        game.damage_flash.hit(60, FlashKind::Damage);
+        game.damage_flash.advance(0.05);
+        let (gain, fog) = game.damage_flash.view();
+        assert!((gain - 0.86).abs() < 0.001);
+        assert!(fog.0 > fog.1);
     }
 
     #[test]
@@ -10148,6 +10246,64 @@ mod tests {
         let fighter = &game.fighters[0];
         assert!(fighter.enforcer_hand_shot(0).1 && fighter.enforcer_hand_shot(1).1);
         assert_eq!(fighter.ammo(), Some(before - 4));
+
+        let art = &map.arsenal[&Weapon::Enforcer];
+        let left = art.enforcer_offhand.as_deref().unwrap();
+        let primary = Command {
+            primary: true,
+            ..Command::default()
+        };
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, primary, &mut hits, &mut sounds);
+        let recovery = game.time;
+        let fighter = &game.fighters[0];
+        assert!(
+            fighter
+                .enforcer_hand_animation(art, 0, recovery + 0.02)
+                .1
+                .is_some()
+        );
+        assert!(
+            fighter
+                .enforcer_hand_animation(left, 1, recovery + 0.02)
+                .1
+                .is_none()
+        );
+        assert!(
+            fighter
+                .enforcer_hand_animation(left, 1, recovery + ENFORCER_OFFHAND_DELAY + 0.02)
+                .1
+                .is_some()
+        );
+        game.time = fighter.ready_at;
+        game.fire(&map, 0, primary, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, primary, &mut hits, &mut sounds);
+        let fighter = &game.fighters[0];
+        assert!(!fighter.enforcer_hand_shot(0).1 && !fighter.enforcer_hand_shot(1).1);
+        assert_eq!(fighter.ammo(), Some(before - 6));
+        game.time = fighter.ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        let windup = game.time;
+        let fighter = &game.fighters[0];
+        assert!(
+            fighter
+                .enforcer_hand_animation(art, 0, windup + 0.02)
+                .1
+                .is_some()
+        );
+        assert!(
+            fighter
+                .enforcer_hand_animation(left, 1, windup + 0.02)
+                .1
+                .is_none()
+        );
+        assert!(
+            fighter
+                .enforcer_hand_animation(left, 1, windup + ENFORCER_OFFHAND_DELAY + 0.02)
+                .1
+                .is_some()
+        );
 
         game.announce(&map, 5, "Head Shot!", &mut sounds);
         game.announce(&map, 1, "Double Kill!", &mut sounds);
@@ -11298,6 +11454,9 @@ mod tests {
                 ..Rules::default()
             },
         );
+        assert!(!map.objective_art.teleport_burst.frames.is_empty());
+        assert!(map.objective_art.teleport_sound.is_some());
+        assert_eq!(game.spawn_effects.visible(0.0).count(), 2);
         assert_eq!(game.fighters[1].spawn, 2);
         let bot = &mut game.fighters[1];
         bot.health = 0;
@@ -11311,6 +11470,15 @@ mod tests {
         game.time = 2.0;
         game.step(&mut map, Command::default(), 1.0 / 120.0);
         let bot = &game.fighters[1];
+        let (effect, yaw, age) = game.spawn_effects.visible(game.time).next().unwrap();
+        assert!(distance_squared(effect, bot.walker.position) < 0.01);
+        assert_eq!((yaw, age), (bot.yaw, 0.0));
+        assert_eq!(
+            game.spawn_effects
+                .visible(game.time + crate::teleport::BURST_TIME)
+                .count(),
+            0
+        );
         assert_eq!(bot.spawn, 1);
         assert_eq!((bot.score, bot.deaths, bot.health), (3, 1, 100));
         assert_eq!(bot.stats.kills, 4);
@@ -11799,10 +11967,13 @@ mod tests {
         game.objectives.tick(&map, &mut game.fighters, 1.0);
         assert_eq!(game.flag_icon_states(), Some([1, 1]));
         game.fighters[1].capture_body();
-        let (carried, _, home) = game.flag_models(&map, 1.0)[0].unwrap();
+        let (carried, carried_yaw, home) = game.flag_models(&map, 1.0)[0].unwrap();
         let (carrier, yaw) = game.fighters[1].body_transform(1.0);
         assert!(!home);
-        assert!((carried - carrier).dot(Vec3(yaw.cos(), yaw.sin(), 0.0)) < -25.0);
+        let heading = Vec3(yaw.cos(), yaw.sin(), 0.0);
+        let shaft = carried + heading * 24.0;
+        assert_eq!(carried_yaw, yaw);
+        assert!((shaft - carrier).dot(heading).abs() < 6.0);
         assert!(carried.2 > carrier.2);
         assert!(game.flag_models(&map, 1.0)[1].is_none());
 

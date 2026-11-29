@@ -838,36 +838,35 @@ pub fn load(
             )
         });
     }
-    if has_portals {
-        objectives.teleport_sound = cached_wave(
-            &assets,
-            &mut waves,
-            find_export(&assets, "botpack", "Resp2A", "Sound"),
-        );
-    }
-    if has_portals {
-        objectives.teleport_burst = objective_motion(
+    objectives.teleport_sound = cached_wave(
+        &assets,
+        &mut waves,
+        find_export(&assets, "botpack", "Resp2A", "Sound"),
+    );
+    objectives.teleport_burst = objective_motion(
+        &mut assets,
+        &mut class_cache,
+        &mut textures,
+        "UTTeleportEffect",
+        "Burst",
+        None,
+    );
+    objectives.teleport_burst.rate *= 0.6;
+    objectives.portal = ["VisibleTeleporter", "UTTeleEffect"].map(|class| {
+        if class == "VisibleTeleporter" && !has_portals {
+            return Motion::default();
+        }
+        let mut motion = objective_motion(
             &mut assets,
             &mut class_cache,
             &mut textures,
-            "UTTeleportEffect",
-            "Burst",
+            class,
+            "Teleport",
             None,
         );
-        objectives.teleport_burst.rate *= 0.6;
-        objectives.portal = ["VisibleTeleporter", "UTTeleEffect"].map(|class| {
-            let mut motion = objective_motion(
-                &mut assets,
-                &mut class_cache,
-                &mut textures,
-                class,
-                "Teleport",
-                None,
-            );
-            motion.rate *= 2.0;
-            motion
-        });
-    }
+        motion.rate *= 2.0;
+        motion
+    });
     let mut torch_references = Vec::new();
     for &actor in actors {
         if matches!(

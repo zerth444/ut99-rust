@@ -754,6 +754,7 @@ pub struct Practice {
     gib_seed: u32,
     blast_overkill: u16,
     pub(crate) teleports: crate::teleport::Bursts,
+    spawn_sound_pending: bool,
     cheats: cheats::Cheats,
     cheat_ammo: [bool; Weapon::ALL.len()],
     pub health: u16,
@@ -825,6 +826,7 @@ impl Practice {
             gib_seed: 0x4769_6273,
             blast_overkill: 0,
             teleports: crate::teleport::Bursts::default(),
+            spawn_sound_pending: false,
             cheats: cheats::Cheats::default(),
             cheat_ammo: [false; Weapon::ALL.len()],
             health: 100,
@@ -889,6 +891,11 @@ impl Practice {
         };
         game.reset_player(&map.arsenal);
         game
+    }
+
+    pub(crate) fn record_spawn(&mut self, position: Vec3, yaw: f32) {
+        self.teleports.record_one((position, yaw), self.time);
+        self.spawn_sound_pending = true;
     }
 
     pub fn reset_player(&mut self, arsenal: &HashMap<Weapon, WeaponAssets>) {
@@ -1499,6 +1506,9 @@ impl Practice {
         self.decals.follow_movers(&map.movers);
         self.ordnance.follow_movers(&map.movers);
         let mut sounds = SoundEvents::default();
+        if std::mem::take(&mut self.spawn_sound_pending) {
+            sounds.extend(map.objective_art.teleport_sound.iter().cloned());
+        }
         if let Some(art) = &map.player_gibs[0] {
             for chunks in &mut self.body_gibs {
                 chunks.tick(art, map, self.time, dt, &mut self.gib_seed, &mut sounds);
@@ -3312,7 +3322,9 @@ mod tests {
         assert!(game.pain_sound(&map).is_some());
         assert!(game.pain_sound(&map).is_none());
         game.damage_flash.advance(0.01);
-        assert!(game.damage_flash.view().0 < 1.0);
+        let (gain, fog) = game.damage_flash.view();
+        assert_eq!(gain, 1.0);
+        assert!(fog.0 > fog.1);
         game.splash_damage(1000);
         assert!(
             game.begin_death(walker.position, camera.yaw, &map)

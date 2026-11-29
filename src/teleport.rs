@@ -111,6 +111,11 @@ impl Bursts {
             .extend([(out.0, out.1, time), (arrival.0, arrival.1, time)]);
     }
 
+    pub fn record_one(&mut self, location: (Vec3, f32), time: f32) {
+        self.0.retain(|&(_, _, at)| time < at + BURST_TIME);
+        self.0.push((location.0, location.1, time));
+    }
+
     pub fn visible(&self, time: f32) -> impl Iterator<Item = (Vec3, f32, f32)> + '_ {
         self.0.iter().filter_map(move |&(position, yaw, at)| {
             (at <= time && time < at + BURST_TIME).then_some((position, yaw, time - at))

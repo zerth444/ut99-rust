@@ -153,6 +153,9 @@ unsafe fn message_loop(
     let mut cycle = 0;
     let mut camera = Camera::from_start(map.starts[start]);
     let mut walker = Walker::spawn(&map.collision, map.starts[start].position);
+    if !startup && match_rules.is_none() {
+        game.record_spawn(walker.position, camera.yaw);
+    }
     let mut fly = false;
     let mut muted = false;
     let mut audio = if no_sound {
@@ -438,6 +441,7 @@ unsafe fn message_loop(
                                                     map.starts[start].position,
                                                 );
                                                 camera = Camera::from_start(map.starts[start]);
+                                                game.record_spawn(walker.position, camera.yaw);
                                                 fly = false;
                                                 occupied_portal = None;
                                                 pilot_view = None;
@@ -597,6 +601,7 @@ unsafe fn message_loop(
                                             map.starts[start].position,
                                         );
                                         camera = Camera::from_start(map.starts[start]);
+                                        game.record_spawn(walker.position, camera.yaw);
                                         fly = false;
                                         occupied_portal = None;
                                         pilot_view = None;
@@ -634,6 +639,7 @@ unsafe fn message_loop(
                             occupied_portal = None;
                             camera = Camera::from_start(map.starts[start]);
                             walker = Walker::spawn(&map.collision, map.starts[start].position);
+                            game.record_spawn(walker.position, camera.yaw);
                         }
                         key if key == settings.bindings[4] => jump = true,
                         key if settings.dodging && settings.bindings[..4].contains(&key) => {
@@ -967,6 +973,7 @@ unsafe fn message_loop(
                     game.reset_player(&map.arsenal);
                     camera = Camera::from_start(map.starts[start]);
                     walker = Walker::spawn(&map.collision, map.starts[start].position);
+                    game.record_spawn(walker.position, camera.yaw);
                     occupied_portal = None;
                 } else if walker.position.2 >= kill_z && !walker.grounded {
                     walker.advance(&map.collision, Vec3::default(), None, dt);

@@ -823,6 +823,7 @@ impl Frame {
         let view = self.camera_view(camera);
         let zoom = self.zoom;
         self.draw_teleport_bursts(map, &view, &game.teleports, game.time);
+        self.draw_teleport_bursts(map, &view, &game.spawn_effects, game.time);
         let gun = (!piloting
             && !dead
             && !game.finished
@@ -1200,24 +1201,32 @@ impl Frame {
                 } else {
                     player.fired_at
                 };
+                let (pose, tween) = if dual {
+                    player.enforcer_hand_animation(weapon, 0, game.time)
+                } else {
+                    (pose, None)
+                };
                 self.draw_weapon_view(
                     map,
                     camera,
                     player.weapon,
                     weapon,
                     pose,
+                    tween,
                     game.time,
                     muzzle(weapon, right_fired),
                     skin,
                     walk_bob,
                 );
                 if dual && let Some(left) = weapon.enforcer_offhand.as_deref() {
+                    let (pose, tween) = player.enforcer_hand_animation(left, 1, game.time);
                     self.draw_weapon_view(
                         map,
                         camera,
                         Weapon::Enforcer,
                         left,
-                        player.enforcer_hand_pose(left, 1, game.time),
+                        pose,
+                        tween,
                         game.time,
                         muzzle(left, player.enforcer_hand_shot(1).0),
                         skin,
@@ -1415,6 +1424,7 @@ impl Frame {
         kind: Weapon,
         weapon: &crate::game::WeaponAssets,
         pose: crate::game::Pose<'_>,
+        tween: Option<(crate::game::Pose<'_>, f32)>,
         time: f32,
         flash_index: Option<usize>,
         skin: Option<&crate::texture::Texture>,
@@ -1427,11 +1437,22 @@ impl Frame {
             pitch: 0.0,
         };
         let muzzle_flash = flash_index.zip(weapon.flash.as_ref());
+        let muzzle = || {
+            let target = weapon.muzzle_position(pose)?;
+            Some(
+                tween
+                    .and_then(|(from, fraction)| {
+                        let start = weapon.muzzle_position(from)?;
+                        Some(start + (target - start) * fraction)
+                    })
+                    .unwrap_or(target),
+            )
+        };
         let view = View::camera(&view);
         if kind != Weapon::Enforcer
             && let Some((index, flash)) = muzzle_flash
         {
-            self.draw_muzzle_flash(&view, weapon.muzzle_position(pose), flash, index, false);
+            self.draw_muzzle_flash(&view, muzzle(), flash, index, false);
         }
         self.depth.fill(0.0);
         self.layer(Layer::Weapon);
@@ -1462,12 +1483,12 @@ impl Frame {
             skin,
             None,
             Some(ModelLighting::Weapon(&lighting)),
-            None,
+            tween,
         );
         if kind == Weapon::Enforcer
             && let Some((index, flash)) = muzzle_flash
         {
-            self.draw_muzzle_flash(&view, weapon.muzzle_position(pose), flash, index, true);
+            self.draw_muzzle_flash(&view, muzzle(), flash, index, true);
         }
         self.zoom = 1.0;
     }
@@ -1665,6 +1686,7 @@ impl Frame {
                 game.weapon,
                 weapon,
                 pose,
+                None,
                 time,
                 (game.muzzle > game.time).then_some(game.shots as usize),
                 skin,
@@ -3180,9 +3202,20 @@ mod muzzle_tests {
             for fraction in [0.0, 0.5, 1.0] {
                 let pose = motion.sample(fraction / motion.rate).unwrap();
                 let mut unlit = Frame::new();
-                unlit.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, None, None, bob);
+                unlit.draw_weapon_view(&map, &camera, kind, art, pose, None, 0.0, None, None, bob);
                 let mut flash = Frame::new();
-                flash.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, Some(0), None, bob);
+                flash.draw_weapon_view(
+                    &map,
+                    &camera,
+                    kind,
+                    art,
+                    pose,
+                    None,
+                    0.0,
+                    Some(0),
+                    None,
+                    bob,
+                );
                 let Vec3(x, y, z) = art.muzzle_position(pose).unwrap() + weapon_bob(art, bob);
                 let barrel = project(
                     Vertex::point(Vec3(y, z, x)),
@@ -3203,7 +3236,18 @@ mod muzzle_tests {
                     "flash hidden at barrel {barrel:?}, alternate={alternate} frame={fraction}"
                 );
                 let mut hardware = Frame::hardware(&map);
-                hardware.draw_weapon_view(&map, &camera, kind, art, pose, 0.0, Some(0), None, bob);
+                hardware.draw_weapon_view(
+                    &map,
+                    &camera,
+                    kind,
+                    art,
+                    pose,
+                    None,
+                    0.0,
+                    Some(0),
+                    None,
+                    bob,
+                );
                 assert!(
                     hardware.commands.as_ref().unwrap().passes[Layer::Weapon as usize]
                         .batches()
