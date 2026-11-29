@@ -99,7 +99,28 @@ pub(crate) fn clear_radius(
     (delta.dot(delta) < 1.0).then_some(portal.radius + crate::collision::PLAYER_RADIUS)
 }
 
-pub(crate) const BURST_TIME: f32 = 0.5;
+// The two UTTeleEffect actors have a one-second lifespan.
+pub(crate) const BURST_TIME: f32 = 1.0;
+
+#[derive(Default)]
+pub(crate) struct BurstArt {
+    pub lifetime: f32,
+    pub flare: Option<std::sync::Arc<crate::texture::Texture>>,
+    pub draw_sprite: bool,
+    pub scale: f32,
+    pub radius: f32,
+    pub color: [f32; 3],
+}
+
+impl BurstArt {
+    pub fn glow(&self, age: f32) -> f32 {
+        if self.lifetime > 0.0 {
+            (1.0 - age / self.lifetime).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Bursts(Vec<(Vec3, f32, f32)>);

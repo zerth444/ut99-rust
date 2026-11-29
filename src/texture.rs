@@ -17,6 +17,15 @@ pub struct TextureImage {
     opaque: bool,
 }
 
+// These emitters brighten moving sparks, feeding a continuous plume into the heat field.
+struct FireCloud {
+    position: [f32; 2],
+    velocity: [f32; 2],
+    heat: u16,
+    peak: u16,
+    rise: u16,
+}
+
 impl Texture {
     pub(crate) fn read(package: &Package<'_>, export: &Export) -> io::Result<Self> {
         match package.object_name(export.class) {
@@ -75,6 +84,7 @@ impl Texture {
         let mut rising = false;
         let mut rate = 25.0_f32;
         let mut poly_flags = 0;
+        let mut sparks_limit = 1024;
         while let Some(prop) = props.next_tag()? {
             let mut value = prop.value;
             match prop.name {
@@ -82,6 +92,7 @@ impl Texture {
                 "VClamp" => height = value.u32()? as usize,
                 "Palette" => palette = value.index()?,
                 "RenderHeat" => heat = value.byte()?,
+                "SparksLimit" => sparks_limit = (value.u32()? as usize).min(8_000),
                 "bRising" => rising = prop.boolean.unwrap_or(false),
                 "MaxFrameRate" => rate = value.f32()?,
                 "PolyFlags" => poly_flags = value.u32()?,
@@ -108,11 +119,32 @@ impl Texture {
         let mut next = field.clone();
         let mut frames = Vec::with_capacity(32);
         let mut random = 0x5f4a_7c13_u32;
+        let mut clouds = Vec::new();
+        let cloud_limit = sparks_limit.saturating_sub(count);
         let decay = u16::from(255 - heat) / 32;
-        for tick in 0..64 {
-            for &[kind, energy, x, y, a, b, _, speed] in sparks {
+        for tick in 0..96_u8 {
+            for &[kind, energy, x, y, a, b, area, speed] in sparks {
                 random = random.wrapping_mul(1664525).wrapping_add(1013904223);
                 let n = (random >> 24) as u8;
+                if matches!(kind, 20 | 21) {
+                    if clouds.len() < cloud_limit {
+                        let spread = if kind == 21 { f32::from(area) } else { 0.0 };
+                        clouds.push(FireCloud {
+                            position: [
+                                f32::from(x) + f32::from(n) * spread / 256.0,
+                                f32::from(y) + f32::from(n.reverse_bits()) * spread / 256.0,
+                            ],
+                            velocity: [
+                                f32::from(a as i8) / 128.0 + (f32::from(n) / 255.0 - 0.5) * 0.5,
+                                f32::from(b as i8) / 48.0,
+                            ],
+                            heat: u16::from(energy.saturating_sub(speed / 2)),
+                            peak: u16::from(energy),
+                            rise: 6 + u16::from(speed) / 16,
+                        });
+                    }
+                    continue;
+                }
                 let x = (usize::from(x) + usize::from(n) * usize::from(a) / 256) % width;
                 let y = (usize::from(y) + usize::from(n.reverse_bits()) * usize::from(b) / 256)
                     % height;
@@ -123,6 +155,16 @@ impl Texture {
                 };
                 field[y * width + x] = field[y * width + x].max(energy);
             }
+            clouds.retain_mut(|cloud| {
+                let x = (cloud.position[0].floor() as i32).rem_euclid(width as i32) as usize;
+                let y = (cloud.position[1].floor() as i32).rem_euclid(height as i32) as usize;
+                field[y * width + x] = field[y * width + x].max(cloud.heat as u8);
+                for (coordinate, velocity) in cloud.position.iter_mut().zip(cloud.velocity) {
+                    *coordinate += velocity;
+                }
+                cloud.heat += cloud.rise;
+                cloud.heat <= cloud.peak
+            });
             for y in 0..height {
                 let row = ((y + usize::from(rising)) % height) * width;
                 let below = ((y + 1 + usize::from(rising)) % height) * width;
@@ -138,7 +180,7 @@ impl Texture {
                 }
             }
             std::mem::swap(&mut field, &mut next);
-            if tick >= 32 {
+            if tick >= 64 {
                 frames.push(TextureImage {
                     width,
                     height,

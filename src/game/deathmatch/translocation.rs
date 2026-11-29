@@ -19,6 +19,7 @@ pub struct Art {
     pub pickup: Option<Arc<Wave>>,
     pub disrupted: Option<Arc<Wave>>,
     pub teleport: Option<Arc<Wave>>,
+    pub glow: [Option<Arc<crate::texture::Texture>>; 2],
     pub view_offset: Vec3,
 }
 
@@ -64,7 +65,8 @@ impl Module {
                     0.0
                 })
             .max(0.0)
-            + zone.gravity * dt;
+            // Native Projectile PHYS_Falling moves this disk at half zone gravity.
+            + zone.gravity * (dt * 0.5);
         let speed = self.velocity.dot(self.velocity).sqrt();
         if speed > zone.terminal && zone.terminal > 0.0 {
             self.velocity = self.velocity * (zone.terminal / speed);
@@ -86,8 +88,13 @@ impl Module {
                     .map(|(index, mover)| (index, self.point - mover.offset));
                 return;
             }
-            self.bounced_on_floor |= normal.2 > 0.7;
-            self.velocity = (self.velocity - normal * (2.0 * self.velocity.dot(normal))) * 0.3;
+            let into = self.velocity.dot(normal).min(0.0);
+            if self.bounced_on_floor {
+                self.velocity = self.velocity - normal * into;
+                return;
+            }
+            self.bounced_on_floor = normal.2 > 0.7;
+            self.velocity = (self.velocity - normal * (2.0 * into)) * 0.3;
             sounds.extend_at(
                 art.impact.iter().cloned(),
                 self.point,
@@ -163,28 +170,14 @@ impl Match {
             if let Some(module) = &fighter.translocator {
                 self.objectives
                     .drop_for_teleport(id, fighter, self.time, map);
-                let dest =
-                    module.point + Vec3(0.0, 0.0, if module.landed.is_some() { 40.0 } else { 0.0 });
-                let clear = map.collision.player_fits(dest)
-                    && map
-                        .collision
-                        .ray(module.point, dest - module.point)
-                        .is_none();
+                let dest = arrival_position(map, module);
                 let disruptor =
                     (f32::from(module.damage) > art.threshold).then_some(module.disruptor);
                 let module = fighter.translocator.take().unwrap();
                 fighter.fired_at = self.time;
                 fighter.last_alt = true;
                 fighter.ready_at = self.time + 0.1;
-                if !clear {
-                    super::super::emit_shot_sound(
-                        map,
-                        Weapon::Translocator,
-                        true,
-                        (id != 0).then_some(start),
-                        sounds,
-                    );
-                } else {
+                if let Some(dest) = dest {
                     fighter.walker = Walker::spawn(&map.collision, dest);
                     let arrival = fighter.walker.position;
                     fighter.capture_body();
@@ -192,6 +185,7 @@ impl Match {
                     fighter.power.boosted_airborne = false;
                     fighter.portal = None;
                     let team = fighter.team;
+                    let yaw = fighter.yaw;
                     if let Some(disruptor) = disruptor {
                         hits.push(telefrag(id, disruptor));
                         sounds.extend_at(
@@ -214,6 +208,7 @@ impl Match {
                                 hits.push(telefrag(victim, Some(id)));
                             }
                         }
+                        self.spawn_effects.record_one((arrival, yaw), self.time);
                         sounds.extend_at(
                             art.teleport.iter().cloned(),
                             arrival,
@@ -221,6 +216,14 @@ impl Match {
                             1.0,
                         );
                     }
+                } else {
+                    super::super::emit_shot_sound(
+                        map,
+                        Weapon::Translocator,
+                        true,
+                        (id != 0).then_some(start),
+                        sounds,
+                    );
                 }
             }
         } else if let Some(module) = &fighter.translocator {
@@ -343,6 +346,24 @@ impl Match {
         }
     }
 
+    pub(crate) fn translocator_glows<'a>(
+        &'a self,
+        map: &'a Map,
+    ) -> impl Iterator<Item = (Vec3, &'a crate::texture::Texture)> + 'a {
+        self.fighters.iter().filter_map(move |fighter| {
+            let art = equipment(map)?;
+            let module = fighter.translocator.as_ref()?;
+            let age = self.time - module.landed?;
+            if age < art.module.duration() || f32::from(module.damage) > art.threshold {
+                return None;
+            }
+            Some((
+                module.point,
+                art.glow[fighter.team.unwrap_or(0)].as_deref()?,
+            ))
+        })
+    }
+
     pub(crate) fn translocator_modules<'a>(
         &'a self,
         map: &'a Map,
@@ -370,6 +391,37 @@ impl Match {
                 Some((module.point, direction, pose, launch))
             })
     }
+}
+
+fn arrival_position(map: &Map, module: &Module) -> Option<Vec3> {
+    let world = &map.collision;
+    let base = module.point + Vec3(0.0, 0.0, if module.landed.is_some() { 40.0 } else { 0.0 });
+    let fits =
+        |point| world.player_fits(point) && world.ray(module.point, point - module.point).is_none();
+    if fits(base) {
+        return Some(base);
+    }
+    // SetLocation in UE1 can adjust a pawn out of encroachment. A disk fits spaces
+    // the pawn's collision cylinder cannot occupy, even on open stairs and ledges.
+    let mut nearest: Option<(Vec3, f32)> = None;
+    for rise in [0.0_f32, 4.0, 8.0, 16.0, 24.0, 32.0, 40.0] {
+        for radius in [0.0_f32, 4.0, 8.0, PLAYER_RADIUS, 24.0] {
+            let distance = radius * radius + rise * rise;
+            if distance == 0.0 || nearest.is_some_and(|(_, best)| distance >= best) {
+                continue;
+            }
+            let steps = if radius == 0.0 { 1 } else { 8 };
+            for axis in 0..steps {
+                let (sin, cos) = (axis as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                let point = base + Vec3(cos * radius, sin * radius, rise);
+                if fits(point) {
+                    nearest = Some((point, distance));
+                    break;
+                }
+            }
+        }
+    }
+    nearest.map(|(point, _)| point)
 }
 
 fn launch_velocity(direction: Vec3, speed: f32, bot: bool) -> Vec3 {
@@ -408,6 +460,89 @@ mod tests {
         game::deathmatch::{Mode, Rules},
         package::Package,
     };
+
+    #[test]
+    #[ignore = "requires installed Facing Worlds"]
+    fn facing_worlds_translocator_matches_native_range_and_reaches_the_disk() {
+        let path = std::path::Path::new("local/goty/Maps/CTF-Face.unr");
+        let bytes = std::fs::read(path).unwrap();
+        let map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
+        let art = equipment(&map).unwrap();
+        let source = Vec3(6835.405, -1379.221, -1952.0);
+        // Recorded from the stock TranslocatorTarget in UCC on this map.
+        for (pitch, elapsed, native_x, native_z) in [
+            (0.0_f32, 1.804_f32, 5691.494_f32, -2014.080_f32),
+            (25.0_f32.to_radians(), 2.398, 5347.062, -1988.558),
+        ] {
+            let direction = Vec3(-pitch.cos(), 0.0, pitch.sin());
+            let mut disk = Module::new(
+                source,
+                launch_velocity(direction, art.launch_speed, false),
+                0.0,
+            );
+            let mut sounds = SoundEvents::default();
+            for tick in 1..=(elapsed * 120.0).round() as u32 {
+                disk.advance(&map, art, tick as f32 / 120.0, 1.0 / 120.0, &mut sounds);
+            }
+            assert!(
+                (disk.point.0 - native_x).abs() < 45.0,
+                "{pitch} {:?}",
+                disk.point
+            );
+            assert!(
+                (disk.point.2 - native_z).abs() < 14.0,
+                "{pitch} {:?}",
+                disk.point
+            );
+        }
+
+        let mut game = Match::new(
+            &map,
+            0,
+            Rules {
+                mode: Mode::CaptureTheFlag,
+                bots: 0,
+                ..Rules::default()
+            },
+        );
+        let player = &mut game.fighters[0];
+        player.walker = Walker::spawn(&map.collision, map.starts[0].position);
+        player.weapon = Weapon::Translocator;
+        player.yaw = std::f32::consts::PI;
+        player.pitch = 25.0_f32.to_radians();
+        let start = player.walker.position;
+        game.time = 1.0;
+        let mut sounds = SoundEvents::default();
+        let mut hits = Vec::new();
+        game.use_translocator(
+            &map,
+            0,
+            Command {
+                primary: true,
+                ..Command::default()
+            },
+            &mut hits,
+            &mut sounds,
+        );
+        for _ in 0..300 {
+            game.time += 1.0 / 120.0;
+            game.move_translocators(&map, 1.0 / 120.0, &mut sounds);
+        }
+        let disk = game.fighters[0].translocator.as_ref().unwrap();
+        assert!(start.0 - disk.point.0 > 1_400.0, "{:?}", disk.point);
+        game.use_translocator(
+            &map,
+            0,
+            Command {
+                alternate: true,
+                ..Command::default()
+            },
+            &mut hits,
+            &mut sounds,
+        );
+        assert!(start.0 - game.fighters[0].walker.position.0 > 1_400.0);
+        assert_eq!(game.spawn_effects.visible(game.time).count(), 1);
+    }
 
     #[test]
     #[ignore = "requires the local reference-client map installation"]

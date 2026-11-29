@@ -507,6 +507,7 @@ pub struct Scene {
 pub struct ObjectiveArt {
     pub portal: [Motion; 2],
     pub teleport_burst: Motion,
+    pub(crate) teleport_fx: crate::teleport::BurstArt,
     pub teleport_sound: Option<Arc<Wave>>,
     pub torch_sprites: Vec<(Vec3, Arc<Texture>, f32)>,
     pub base: [Motion; 2],
@@ -852,6 +853,43 @@ pub fn load(
         None,
     );
     objectives.teleport_burst.rate *= 0.6;
+    let teleport_class = find_export(&assets, "botpack", "UTTeleportEffect", "Class");
+    let visual = appearance(&mut assets, &mut class_cache, teleport_class);
+    let mut radius = 9_u8;
+    let mut hue = 170_u8;
+    let mut saturation = 96_u8;
+    for (package, name) in [
+        ("unrealshare", "PawnTeleportEffect"),
+        ("botpack", "UTTeleportEffect"),
+    ] {
+        let Some(class) = find_export(&assets, package, name, "Class") else {
+            continue;
+        };
+        let (package, export) = assets.object(class);
+        let mut properties = class_properties(package, export)?;
+        while let Some(mut prop) = properties.next_tag()? {
+            match prop.name {
+                "LightRadius" => radius = prop.value.byte()?,
+                "LightHue" => hue = prop.value.byte()?,
+                "LightSaturation" => saturation = prop.value.byte()?,
+                _ => {}
+            }
+        }
+    }
+    objectives.teleport_fx = crate::teleport::BurstArt {
+        lifetime: visual
+            .lifetime
+            .filter(|&time| time > 0.0)
+            .unwrap_or(crate::teleport::BURST_TIME),
+        flare: visual
+            .texture
+            .and_then(|id| cached_texture(&assets, &mut textures, id)),
+        draw_sprite: visual.draw_type == 1,
+        scale: visual.scale,
+        radius: (f32::from(radius) + 1.0) * 25.0,
+        color: crate::light::hue_color(hue, saturation, 210),
+    };
+
     objectives.portal = ["VisibleTeleporter", "UTTeleEffect"].map(|class| {
         if class == "VisibleTeleporter" && !has_portals {
             return Motion::default();
@@ -2137,9 +2175,14 @@ fn read_translocator(
     let mut module = effect_motion(assets, textures, object, appearance, &mesh, &["Open"]);
     module.rate *= 0.1;
     let impact = cached_wave(assets, waves, impact);
+    let glow = ["Tranglow", "Tranglowb"].map(|name| {
+        let id = find_export(assets, "botpack", name, "Texture")?;
+        cached_texture(assets, textures, id)
+    });
     let mut sound =
         |name| cached_wave(assets, waves, find_export(assets, "botpack", name, "Sound"));
     Some(Art {
+        glow,
         module,
         launch_speed,
         threshold,

@@ -359,6 +359,8 @@ pub struct Frame {
     zoom: f32,
     roll: f32,
     animated_lightmaps: HashMap<usize, CachedLightmap>,
+    burst_lights: Vec<crate::light::BurstLight>,
+    burst_lightmaps: HashMap<usize, (std::sync::Arc<crate::light::Lightmap>, Vec<[f32; 3]>)>,
 }
 
 struct CachedLightmap {
@@ -378,6 +380,8 @@ impl Frame {
             zoom: 1.0,
             roll: 0.0,
             animated_lightmaps: HashMap::new(),
+            burst_lights: Vec::new(),
+            burst_lightmaps: HashMap::new(),
         }
     }
 
@@ -392,6 +396,8 @@ impl Frame {
             zoom: 1.0,
             roll: 0.0,
             animated_lightmaps: HashMap::new(),
+            burst_lights: Vec::new(),
+            burst_lightmaps: HashMap::new(),
         }
     }
 
@@ -529,6 +535,7 @@ impl Frame {
             commands.clear();
         }
         self.update_lighting(map, time);
+        self.update_burst_lighting(map);
         if let Some(sky) = &map.sky {
             self.layer(Layer::Sky);
             let sky_camera = Camera {
@@ -813,6 +820,8 @@ impl Frame {
             fov
         };
         self.zoom = (0.5 * fov.to_radians()).tan().recip();
+        self.queue_burst_lights(map, &game.teleports, game.time);
+        self.queue_burst_lights(map, &game.spawn_effects, game.time);
         self.draw_scene(
             map,
             camera,
@@ -861,6 +870,9 @@ impl Frame {
                 pose.current,
                 Some(pose),
             );
+        }
+        for (position, texture) in game.translocator_glows(map) {
+            self.world_sprite(&view, position, texture.image(game.time), 0.5, 1.0);
         }
         for (barrel, offset) in game.training_barrels(map) {
             let model = View {
@@ -1273,22 +1285,27 @@ impl Frame {
         time: f32,
     ) {
         self.layer(Layer::Effects);
-        let burst = &map.objective_art.teleport_burst;
+        let effect = &map.objective_art.teleport_fx;
         for (position, yaw, age) in bursts.visible(time) {
-            let glow = 1.0 - age / crate::teleport::BURST_TIME;
-            let swirl = &map.objective_art.portal[1];
-            for (motion, point, angle, looping) in [
-                (burst, position, yaw, false),
-                (swirl, position, 0.0, true),
-                (swirl, position - Vec3(0.0, 0.0, 10.0), yaw + 2.4, true),
-            ] {
-                let pose = if looping {
-                    motion.sample_loop(age)
-                } else {
-                    motion.sample(age)
-                };
-                if let Some(pose) = pose {
-                    let model = view.in_model(point, Vec3(angle.cos(), angle.sin(), 0.0), 1.0);
+            let glow = effect.glow(age);
+            if glow <= 0.0 {
+                continue;
+            }
+            if effect.draw_sprite {
+                if let Some(flare) = &effect.flare {
+                    self.world_sprite(view, position, flare.image(age), effect.scale, glow);
+                }
+            } else if let Some(pose) = map.objective_art.teleport_burst.sample(age) {
+                let model = view.in_model(position, Vec3(yaw.cos(), yaw.sin(), 0.0), 1.0);
+                self.draw_faces_in_view(pose.current, &model, time, false, Some(pose), Some(glow));
+            }
+            if let Some(pose) = map.objective_art.portal[1].sample_loop(age) {
+                // The native effect spawns one centered ring and another ten units lower.
+                let seed = ((time - age).to_bits() ^ position.0.to_bits() ^ position.1.to_bits())
+                    .wrapping_mul(0x9e37_79b9);
+                let angle = (seed >> 16) as f32 * (std::f32::consts::TAU / 65536.0);
+                for (point, yaw) in [(position, yaw), (position - Vec3(0.0, 0.0, 10.0), angle)] {
+                    let model = view.in_model(point, Vec3(yaw.cos(), yaw.sin(), 0.0), 1.0);
                     self.draw_faces_in_view(
                         pose.current,
                         &model,
@@ -1300,6 +1317,19 @@ impl Frame {
                 }
             }
         }
+    }
+
+    fn queue_burst_lights(&mut self, map: &Map, bursts: &crate::teleport::Bursts, time: f32) {
+        let effect = &map.objective_art.teleport_fx;
+        self.burst_lights
+            .extend(bursts.visible(time).filter_map(|(position, _, age)| {
+                let glow = effect.glow(age);
+                (glow > 0.0 && effect.radius > 0.0).then_some(crate::light::BurstLight {
+                    position,
+                    radius: effect.radius,
+                    color: effect.color.map(|channel| channel * glow),
+                })
+            }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1359,10 +1389,7 @@ impl Frame {
                     if signs == [true, true] {
                         return None;
                     }
-                    let animated = self
-                        .animated_lightmaps
-                        .get(&(std::sync::Arc::as_ptr(lightmap) as usize))
-                        .map(|cached| cached.colors.as_slice());
+                    let animated = self.lightmap_colors(lightmap);
                     Some(lightmap.sample(
                         offset.dot(face.u_axis) + face.pan[0],
                         offset.dot(face.v_axis) + face.pan[1],
@@ -1578,6 +1605,7 @@ impl Frame {
             shake_roll
         };
         self.zoom = (0.5 * game.field_of_view().to_radians()).tan().recip();
+        self.queue_burst_lights(map, &game.teleports, game.time);
         self.draw(map, camera, time);
         self.layer(Layer::Effects);
         let view = self.camera_view(camera);
@@ -2695,9 +2723,15 @@ impl Frame {
             return;
         }
         let colors = face.lightmap.as_deref().and_then(|lightmap| {
-            self.animated_lightmaps
-                .get(&(lightmap as *const _ as usize))
-                .map(|cached| cached.colors.as_slice())
+            let id = lightmap as *const _ as usize;
+            self.burst_lightmaps
+                .get(&id)
+                .map(|(_, colors)| colors.as_slice())
+                .or_else(|| {
+                    self.animated_lightmaps
+                        .get(&id)
+                        .map(|cached| cached.colors.as_slice())
+                })
         });
         let modulated = flags & MODULATED != 0;
         let translucent = flags & 4 != 0;
@@ -2831,6 +2865,57 @@ impl Frame {
                 w0 += d_x[0];
                 w1 += d_x[1];
                 w2 += d_x[2];
+            }
+        }
+    }
+
+    fn lightmap_colors(&self, lightmap: &crate::light::Lightmap) -> Option<&[[f32; 3]]> {
+        let id = lightmap as *const _ as usize;
+        self.burst_lightmaps
+            .get(&id)
+            .map(|(_, colors)| colors.as_slice())
+            .or_else(|| {
+                self.animated_lightmaps
+                    .get(&id)
+                    .map(|cached| cached.colors.as_slice())
+            })
+    }
+
+    fn update_burst_lighting(&mut self, map: &Map) {
+        let previous = std::mem::take(&mut self.burst_lightmaps);
+        if !self.burst_lights.is_empty() {
+            for face in &map.faces {
+                let Some(lightmap) = &face.lightmap else {
+                    continue;
+                };
+                let id = std::sync::Arc::as_ptr(lightmap) as usize;
+                if self.burst_lightmaps.contains_key(&id) {
+                    continue;
+                }
+                let base = self
+                    .animated_lightmaps
+                    .get(&id)
+                    .map_or(lightmap.gpu_data().4, |cached| cached.colors.as_slice());
+                if let Some(colors) =
+                    lightmap.light_burst(face, &self.burst_lights, &map.collision, base)
+                {
+                    if let Some(commands) = &mut self.commands {
+                        commands.update_lightmap(lightmap, &colors);
+                    }
+                    self.burst_lightmaps.insert(id, (lightmap.clone(), colors));
+                }
+            }
+        }
+        self.burst_lights.clear();
+        if let Some(commands) = &mut self.commands {
+            for (id, (lightmap, _)) in previous {
+                if !self.burst_lightmaps.contains_key(&id) {
+                    let base = self
+                        .animated_lightmaps
+                        .get(&id)
+                        .map_or(lightmap.gpu_data().4, |cached| cached.colors.as_slice());
+                    commands.update_lightmap(&lightmap, base);
+                }
             }
         }
     }
@@ -3110,6 +3195,68 @@ mod muzzle_tests {
     use super::*;
     use crate::game::deathmatch::{Match, Mode, Rules};
     use crate::package::Package;
+
+    #[test]
+    #[ignore = "requires stock Facing Worlds textures and lightmaps"]
+    fn facing_worlds_renders_torch_fire_and_the_complete_spawn_burst() {
+        let path = Path::new("local/goty/Maps/CTF-Face.unr");
+        let bytes = std::fs::read(path).unwrap();
+        let map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
+        let corners = [
+            Vec3(6706.179, 473.469, -1759.894),
+            Vec3(6241.249, 472.102, -1757.894),
+        ];
+        for corner in corners {
+            let torch = map
+                .props
+                .iter()
+                .find(|prop| {
+                    let d = prop.position - corner;
+                    d.dot(d) < 1.0
+                })
+                .unwrap();
+            let fire = torch
+                .faces
+                .iter()
+                .filter_map(|face| face.texture.as_ref())
+                .find(|texture| texture.size() == (64.0, 128.0))
+                .unwrap();
+            let bright = |time| {
+                let image = fire.image(time);
+                (0..64)
+                    .flat_map(|x| (0..128).map(move |y| (x, y)))
+                    .filter_map(|(x, y)| image.sample(x as f32, y as f32, true))
+                    .filter(|color| color[0] > 120.0 && color[0] > color[2] * 1.5)
+                    .count()
+            };
+            assert!(bright(0.0) > 100, "only {} bright pixels", bright(0.0));
+            assert_ne!(fire.image(0.0).bgra(), fire.image(0.17).bgra());
+        }
+        let art = &map.objective_art.teleport_fx;
+        assert!(art.flare.is_some() && art.radius > 0.0 && art.glow(0.0) > art.glow(0.2));
+        assert!(!map.objective_art.portal[1].frames.is_empty());
+        let point = map.flag_bases[0].unwrap() + Vec3(0.0, 0.0, 12.0);
+        let mut bursts = crate::teleport::Bursts::default();
+        bursts.record_one((point, 0.0), 1.0);
+        let camera = Camera {
+            position: point - Vec3(125.0, 0.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let mut frame = Frame::hardware(&map);
+        frame.queue_burst_lights(&map, &bursts, 1.04);
+        frame.draw_scene(&map, &camera, 1.04, true);
+        assert!(
+            !frame.burst_lightmaps.is_empty(),
+            "spawn light did not reach nearby BSP"
+        );
+        frame.draw_teleport_bursts(&map, &View::camera(&camera), &bursts, 1.04);
+        frame.draw_scene(&map, &camera, 2.0, true);
+        assert!(
+            frame.burst_lightmaps.is_empty(),
+            "spawn light remained after expiry"
+        );
+    }
 
     #[test]
     #[ignore = "requires the reference-client map"]

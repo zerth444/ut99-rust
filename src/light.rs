@@ -274,7 +274,7 @@ pub fn read_lights(package: &Package<'_>, refs: &[i32]) -> io::Result<HashMap<i3
     Ok(lights)
 }
 
-fn hue_color(hue: u8, saturation: u8, brightness: u8) -> [f32; 3] {
+pub(crate) fn hue_color(hue: u8, saturation: u8, brightness: u8) -> [f32; 3] {
     let hue = f32::from(hue) / 85.0;
     let fraction = hue.fract();
     let gray = f32::from(saturation) / 255.0;
@@ -307,6 +307,12 @@ pub(crate) fn zone_ambient(package: &Package<'_>, actor: i32) -> io::Result<[f32
         }
     }
     Ok(hue_color(hue, saturation, brightness))
+}
+
+pub(crate) struct BurstLight {
+    pub position: Vec3,
+    pub radius: f32,
+    pub color: [f32; 3],
 }
 
 pub struct Lightmap {
@@ -406,6 +412,70 @@ impl Lightmap {
             colors,
             animated,
         })
+    }
+
+    pub(crate) fn light_burst(
+        &self,
+        face: &Face,
+        lights: &[BurstLight],
+        collision: &crate::collision::Collision,
+        base: &[[f32; 3]],
+    ) -> Option<Vec<[f32; 3]>> {
+        let across_u = face.v_axis.cross(face.normal);
+        let across_v = face.normal.cross(face.u_axis);
+        let determinant = face.u_axis.dot(across_u);
+        if determinant.abs() < 0.00001 {
+            return None;
+        }
+        let u = across_u * (self.scale[0] / determinant);
+        let v = across_v * (self.scale[1] / determinant);
+        let start = face.origin
+            + across_u * (self.pan[0] / determinant)
+            + across_v * (self.pan[1] / determinant);
+        let end_u = u * (self.width - 1) as f32;
+        let end_v = v * (self.height - 1) as f32;
+        let center = start + (end_u + end_v) * 0.5;
+        let half_diagonal = (end_u.dot(end_u).sqrt() + end_v.dot(end_v).sqrt()) * 0.5;
+        let mut result: Option<Vec<[f32; 3]>> = None;
+        for light in lights {
+            let offset = light.position - center;
+            if offset.dot(face.normal) < 0.0
+                || offset.dot(offset) > (light.radius + half_diagonal).powi(2)
+            {
+                continue;
+            }
+            let relative = light.position - face.origin;
+            let closest_x = ((relative.dot(face.u_axis) - self.pan[0]) / self.scale[0])
+                .clamp(0.0, (self.width - 1) as f32);
+            let closest_y = ((relative.dot(face.v_axis) - self.pan[1]) / self.scale[1])
+                .clamp(0.0, (self.height - 1) as f32);
+            let closest = start + u * closest_x + v * closest_y + face.normal;
+            if collision
+                .ray(light.position, closest - light.position)
+                .is_some()
+            {
+                continue;
+            }
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    let point = start + u * x as f32 + v * y as f32;
+                    let delta = light.position - point;
+                    let distance = delta.dot(delta).sqrt();
+                    if distance >= light.radius || distance <= 0.01 {
+                        continue;
+                    }
+                    let fraction = (distance / light.radius).max(0.01);
+                    let falloff =
+                        ((1.0 - fraction).powi(2) * (1.0 + 2.0 * fraction) / fraction).min(1.0);
+                    let amount = falloff * delta.dot(face.normal).max(0.0) / distance;
+                    let colors = result.get_or_insert_with(|| base.to_vec());
+                    for (channel, color) in colors[y * self.width + x].iter_mut().zip(light.color) {
+                        *channel += amount * color;
+                    }
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn animated_ids(&self) -> impl Iterator<Item = i32> + '_ {
