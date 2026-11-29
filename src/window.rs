@@ -798,7 +798,7 @@ unsafe fn message_loop(
                     let controls = !console.open
                         && briefing_page.is_none()
                         && (game.finished || game.assault_end_camera(map).is_none());
-                    let events = match_clock.advance(
+                    let events = match_clock.advance_at_speed(
                         game,
                         map,
                         if controls {
@@ -808,7 +808,8 @@ unsafe fn message_loop(
                         },
                         [controls && shoot, controls && secondary],
                         controls && jump_pressed,
-                        frame_dt * f64::from(settings.game_speed) / 100.0,
+                        frame_dt,
+                        f64::from(settings.game_speed) / 100.0,
                     );
                     if let Some(audio) = &mut audio {
                         audio.play_events(events);

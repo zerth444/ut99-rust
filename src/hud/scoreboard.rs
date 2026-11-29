@@ -102,7 +102,7 @@ impl Hud {
             }
         } else if training {
             "Training".to_owned()
-        } else if game.overtime {
+        } else if game.overtime && !game.finished {
             "Sudden death".to_owned()
         } else if limit > 0 && !game.finished {
             format!("{}  {limit}", mode.goal_label())
@@ -207,10 +207,10 @@ impl Hud {
             }
         }
 
-        let elapsed = clock(game.time);
+        let elapsed = clock(game.elapsed());
         let timer = if let Some(time) = assault.as_ref().and_then(|state| state.attack_time) {
             format!("Attack time  {}", clock(time))
-        } else if !game.finished && (seconds > 0 || assault.is_some()) {
+        } else if !game.finished && !game.overtime && (seconds > 0 || assault.is_some()) {
             format!(
                 "Elapsed  {elapsed}   /   Left  {}",
                 clock(f32::from(game.remaining()))

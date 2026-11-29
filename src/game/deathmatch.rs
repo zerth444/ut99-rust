@@ -1213,6 +1213,7 @@ pub struct Match {
     scene_offset: f32,
     wait_for_start_jump_release: bool,
     pub time: f32,
+    clock_time: f64,
     pub fighters: Vec<Fighter>,
     pub finished: bool,
     pub overtime: bool,
@@ -1305,6 +1306,7 @@ impl Match {
             scene_offset: 0.0,
             wait_for_start_jump_release: false,
             time: 0.0,
+            clock_time: 0.0,
             fighters: Vec::with_capacity(rules.bots + 1),
             finished: false,
             overtime: false,
@@ -1883,6 +1885,7 @@ impl Match {
         self.spawn_sounds.clear();
         self.cheats.flight = Flight::Walk;
         self.time = 0.0;
+        self.clock_time = 0.0;
         self.scene_offset = 0.0;
         self.wait_for_start_jump_release = false;
         self.finished = false;
@@ -1985,13 +1988,24 @@ impl Match {
     }
 
     pub fn remaining(&self) -> u16 {
-        let (limit, time) = self
-            .assault
-            .as_ref()
-            .map_or((f32::from(self.rules.seconds), self.time), |round| {
-                (round.limit, round.conquered_at().unwrap_or(self.time))
-            });
-        (limit - time).ceil().max(0.0) as u16
+        let (limit, time) = self.assault.as_ref().map_or(
+            (f64::from(self.rules.seconds), self.clock_time),
+            |round| {
+                (
+                    f64::from(round.limit),
+                    f64::from(round.conquered_at().unwrap_or(self.time)),
+                )
+            },
+        );
+        (limit - time - 1e-7).ceil().max(0.0) as u16
+    }
+
+    pub(crate) fn elapsed(&self) -> f32 {
+        if self.assault.is_some() {
+            self.time
+        } else {
+            self.clock_time as f32
+        }
     }
 
     pub fn assault_status<'a>(&self, map: &'a Map) -> Option<AssaultStatus<'a>> {
@@ -2162,6 +2176,7 @@ impl Match {
         self.announcement
             .filter(|&(_, until)| self.time < until)
             .map(|(text, _)| text)
+            .or_else(|| (self.overtime && !self.finished).then_some("SUDDEN DEATH"))
     }
 
     pub(crate) fn speech_age(&self) -> f32 {
@@ -2564,7 +2579,18 @@ impl Match {
         (message, sounds)
     }
 
-    pub fn step(&mut self, map: &mut Map, mut command: Command, dt: f32) -> SoundEvents {
+    #[cfg(test)]
+    pub fn step(&mut self, map: &mut Map, command: Command, dt: f32) -> SoundEvents {
+        self.step_timed(map, command, dt, f64::from(dt))
+    }
+
+    fn step_timed(
+        &mut self,
+        map: &mut Map,
+        mut command: Command,
+        dt: f32,
+        clock_dt: f64,
+    ) -> SoundEvents {
         let mut sounds = SoundEvents::default();
         if let Some(preview) = &mut self.preview {
             if preview.step(map, command, dt) {
@@ -2597,6 +2623,7 @@ impl Match {
         }
         let before = self.remaining();
         self.time += dt;
+        self.clock_time += clock_dt;
         self.damage_flash.advance(dt);
         self.blood_hits
             .retain(|hit| self.time - hit.born < map.blood.duration());
@@ -3254,9 +3281,8 @@ impl Match {
             } else if self.rules.mode == Mode::LastManStanding && score_reached {
                 self.finished = true;
                 self.announcement = Some(("MATCH DRAWN", self.time + 3.0));
-            } else if !self.overtime {
+            } else {
                 self.overtime = true;
-                self.announcement = Some(("SUDDEN DEATH", self.time + 3.0));
             }
         }
         if flight.is_some() && self.pilot_index().is_none() {
@@ -12506,6 +12532,53 @@ mod tests {
 
     #[test]
     #[ignore = "requires local GOTY data"]
+    fn regulation_clock_keeps_real_time_through_slow_motion_and_long_frames() {
+        let (mut map, _) = flight_fixture();
+        for mode in [Mode::Deathmatch, Mode::CaptureTheFlag] {
+            let mut game = Match::new(
+                &map,
+                0,
+                Rules {
+                    mode,
+                    bots: 0,
+                    seconds: 2,
+                    ..Rules::default()
+                },
+            )
+            .with_preview(&map);
+            let mut clock = Timestep::default();
+            let mut advance = |game: &mut Match, command, elapsed| {
+                clock.advance_at_speed(game, &mut map, command, [false; 2], false, elapsed, 0.5);
+            };
+            advance(&mut game, Command::default(), 3.0);
+            assert!(game.waiting_to_start());
+            assert_eq!(game.remaining(), 2);
+            advance(
+                &mut game,
+                Command {
+                    primary: true,
+                    ..Command::default()
+                },
+                1.0 / 60.0,
+            );
+            assert!(!game.waiting_to_start());
+            assert_eq!(game.elapsed(), 0.0);
+            if mode == Mode::CaptureTheFlag {
+                game.objectives.scores = [1, 0];
+            }
+            advance(&mut game, Command::default(), 1.0);
+            assert_eq!(game.remaining(), 1);
+            assert!(!game.finished);
+            advance(&mut game, Command::default(), 1.0);
+            assert_eq!(game.remaining(), 0);
+            assert!(game.finished);
+            assert_eq!(game.winner(), Some(0));
+            assert!(game.time < 0.6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local GOTY data"]
     fn match_credits_a_dead_shooter_and_handles_self_damage_and_time_limit() {
         let mut map = arena();
         let mut game = Match::new(
@@ -12519,6 +12592,7 @@ mod tests {
             },
         );
         game.time = 2.0;
+        game.clock_time = 2.0;
         let mut sounds = SoundEvents::default();
         let hit = |victim, owner| Hit {
             point: None,
@@ -12569,6 +12643,8 @@ mod tests {
         assert!(!game.finished && game.overtime);
         assert_eq!(game.remaining(), 0);
         assert!(game.result_camera(&map).is_none());
+        game.time += 3.1;
+        assert_eq!(game.announcement(), Some("SUDDEN DEATH"));
         let before_score = game.fighters[0].score;
         game.fighters[1].protected_until = 0.0;
         game.apply_hit(&map, hit(1, 0), &mut sounds);
