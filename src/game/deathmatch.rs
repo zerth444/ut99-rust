@@ -1216,6 +1216,7 @@ pub struct Match {
     clock_time: f64,
     pub fighters: Vec<Fighter>,
     pub finished: bool,
+    result_orbit: [f32; 2],
     pub overtime: bool,
     pub(crate) guidance_lost_until: f32,
     pub hud_scale: f32,
@@ -1309,6 +1310,7 @@ impl Match {
             clock_time: 0.0,
             fighters: Vec::with_capacity(rules.bots + 1),
             finished: false,
+            result_orbit: [0.0; 2],
             overtime: false,
             guidance_lost_until: 0.0,
             hud_scale: 1.0,
@@ -1889,6 +1891,7 @@ impl Match {
         self.scene_offset = 0.0;
         self.wait_for_start_jump_release = false;
         self.finished = false;
+        self.result_orbit = [0.0; 2];
         self.overtime = false;
         self.guidance_lost_until = 0.0;
         self.traces.clear();
@@ -2045,9 +2048,7 @@ impl Match {
         let player = &self.fighters[0];
         crate::hud_art::State {
             hud_scale: scale,
-            team: player
-                .team
-                .filter(|_| self.rules.mode == Mode::CaptureTheFlag),
+            team: player.team,
             time: self.time,
             pickup_time: player.pickup_time,
             score: player.score,
@@ -2432,37 +2433,44 @@ impl Match {
         if !self.finished {
             return None;
         }
-        let winner = &self.fighters[self.winner()?];
+        let winner = &self.fighters[self.winner().unwrap_or(0)];
         let subject = winner.walker.position + Vec3(0.0, 0.0, 14.0);
-        let view = winner.camera(map);
-        for offset in [
-            view.forward() * -1.0,
-            view.right(),
-            view.right() * -1.0,
-            view.forward(),
-        ] {
-            let delta = offset * 158.0 + Vec3(0.0, 0.0, 58.0);
-            let position = map
+        let radius = 158.0_f32.hypot(58.0);
+        let elevation = 58.0_f32.atan2(158.0);
+        let position_at = |yaw: f32, pitch: f32| {
+            let (sin, cos) = yaw.sin_cos();
+            let (up, horizontal) = pitch.sin_cos();
+            let direction = Vec3(-cos * horizontal, -sin * horizontal, up);
+            let delta = direction * radius;
+            let distance = map
                 .collision
                 .ray_surface(subject, delta)
-                .map_or(subject + delta, |(point, _)| point - unit(delta) * 14.0);
-            let look = subject - position;
-            if look.dot(look) >= 72.0_f32.powi(2) {
-                let (yaw, pitch) = aim_error(look, 0.0, 0.0);
-                return Some(Camera {
-                    position,
-                    yaw,
-                    pitch,
+                .map_or(radius, |(hit, _)| {
+                    ((hit - subject).dot(direction) - 12.0).max(0.0)
                 });
-            }
-        }
-        None
+            (subject + direction * distance, distance)
+        };
+        let start_yaw = [0.0, 1.0, -1.0, 2.0]
+            .map(|quarter| winner.yaw + quarter * std::f32::consts::FRAC_PI_2)
+            .into_iter()
+            .find(|&yaw| position_at(yaw, elevation).1 >= 72.0)
+            .unwrap_or(winner.yaw);
+        let yaw = start_yaw + self.result_orbit[0];
+        let pitch = elevation + self.result_orbit[1];
+        Some(Camera {
+            position: position_at(yaw, pitch).0,
+            yaw,
+            pitch: -pitch,
+        })
     }
 
     pub(crate) fn assault_end_camera<'a>(
         &self,
         map: &'a Map,
     ) -> Option<&'a crate::assault::EndCamera> {
+        if self.finished && self.result_orbit != [0.0; 2] {
+            return None;
+        }
         self.assault.as_ref()?.conquered_at()?;
         map.assault.as_ref()?.end_camera.as_ref()
     }
@@ -2610,6 +2618,10 @@ impl Match {
         if self.finished {
             if command.restart {
                 self.restart(map);
+            } else {
+                self.result_orbit[0] =
+                    (self.result_orbit[0] + command.look[0]) % std::f32::consts::TAU;
+                self.result_orbit[1] = (self.result_orbit[1] - command.look[1]).clamp(-0.95, 1.02);
             }
             return sounds;
         }
@@ -5701,15 +5713,14 @@ impl Match {
         }
         let fighter = &mut self.fighters[id];
         let mut equipping = false;
-        if face_tactics
-            && !carrying_flag
-            && self.objectives.flags_home()
+        if (self.rules.mode == Mode::TeamDeathmatch
+            || (face_tactics && !carrying_flag && self.objectives.flags_home()))
             && !Weapon::ALL.into_iter().any(|weapon| {
                 weapon.switch_priority() > Weapon::Enforcer.switch_priority()
                     && fighter.inventory.usable(weapon)
             })
         {
-            equipping = ctf_weapon_destination(&self.navigation, map, fighter, self.time)
+            equipping = weapon_pickup_destination(&self.navigation, map, fighter, self.time)
                 .is_some_and(|point| {
                     objective = Some(point);
                     true
@@ -5888,7 +5899,9 @@ impl Match {
                 && !defending
                 && fighter.bot.goal.and_then(Step::movement_goal).is_some()
                 && target.is_some_and(|(_, _, _, range, _)| range > 580.0_f32.powi(2)))
-            || (equipping && target.is_some_and(|(_, _, _, range, _)| range > 300.0_f32.powi(2)))
+            || (equipping
+                && (self.rules.mode == Mode::TeamDeathmatch
+                    || target.is_some_and(|(_, _, _, range, _)| range > 300.0_f32.powi(2))))
             || (self.rules.mode == Mode::CaptureTheFlag
                 && fighter.bot.goal.and_then(Step::movement_goal).is_some()
                 && target.is_some_and(|(opponent, point, _, distance, _)| {
@@ -6224,16 +6237,17 @@ impl Match {
             } else {
                 objective
                     .and_then(|point| {
-                        let continuation = if arrived && !objective_changed && approach_fort {
-                            self.navigation.continue_from_waypoint(
-                                &map.collision,
-                                movement_goal?,
-                                point,
-                                blocked,
-                            )
-                        } else {
-                            None
-                        };
+                        let continuation =
+                            if arrived && !objective_changed && (approach_fort || equipping) {
+                                self.navigation.continue_from_waypoint(
+                                    &map.collision,
+                                    movement_goal?,
+                                    point,
+                                    blocked,
+                                )
+                            } else {
+                                None
+                            };
                         continuation
                             .or_else(|| {
                                 self.navigation.next_step_avoiding(
@@ -6289,15 +6303,18 @@ impl Match {
                     })
             };
             bot.goal = objective_step.or_else(|| {
-                if stalled {
-                    return None;
-                }
+                let team_deathmatch = self.rules.mode == Mode::TeamDeathmatch;
+                let stocked = fighter
+                    .inventory
+                    .preferred_with_favorite(560.0, favorite)
+                    .switch_priority()
+                    > Weapon::Enforcer.switch_priority();
                 let mut supplies: Vec<_> = map
                     .props
                     .iter()
                     .filter(|prop| {
                         prop.visible
-                            && distance_squared(prop.position, position) > 42.0_f32.powi(2)
+                            && !near_waypoint(prop.position, position)
                             && match prop.item {
                                 Some(Item::Health(_, max)) => fighter.health < max.min(80),
                                 Some(Item::Armor(kind)) => {
@@ -6316,11 +6333,20 @@ impl Match {
                                 _ => false,
                             }
                     })
-                    .map(|prop| prop.position)
+                    .map(|prop| {
+                        let distance = distance_squared(prop.position, position);
+                        let cost = if team_deathmatch
+                            && stocked
+                            && matches!(prop.item, Some(Item::Armor(_)))
+                        {
+                            distance * 0.3
+                        } else {
+                            distance
+                        };
+                        (prop.position, cost)
+                    })
                     .collect();
-                supplies.sort_by(|a, b| {
-                    distance_squared(*a, position).total_cmp(&distance_squared(*b, position))
-                });
+                supplies.sort_by(|a, b| a.1.total_cmp(&b.1));
                 let chase = bot
                     .last_seen
                     .filter(|&(point, time)| {
@@ -6328,30 +6354,25 @@ impl Match {
                             && distance_squared(point, position) > 90.0_f32.powi(2)
                     })
                     .map(|(point, _)| point);
-                let supply = supplies
-                    .into_iter()
-                    .take(2)
-                    .find_map(|point| self.navigation.next_step(&map.collision, position, point));
-                let pursue = chase
-                    .and_then(|point| self.navigation.next_step(&map.collision, position, point));
-                let stocked = fighter
-                    .inventory
-                    .preferred_with_favorite(560.0, favorite)
-                    .switch_priority()
-                    > Weapon::Enforcer.switch_priority();
-                if stocked {
-                    pursue.or(supply)
+                let route = |point| {
+                    self.navigation
+                        .next_step_avoiding(&map.collision, position, point, blocked)
+                };
+                let supply = || supplies.into_iter().find_map(|(point, _)| route(point));
+                let pursue = || chase.and_then(route);
+                if stocked && !team_deathmatch {
+                    pursue().or_else(supply)
                 } else {
-                    supply.or(pursue)
+                    supply().or_else(pursue)
                 }
             });
-            if bot.goal.is_none() && (objective.is_some() || stalled) {
+            if bot.goal.is_none() {
+                bot.goal = navigation::swim_to_surface(&map.collision, position, blocked);
+            }
+            if bot.goal.is_none() {
                 bot.goal = self
                     .navigation
                     .recovery(&map.collision, position, objective, blocked);
-            }
-            if bot.goal.is_none() {
-                bot.goal = navigation::swim_to_surface(&map.collision, position, blocked);
             }
             if bot.goal.is_none() {
                 bot.goal = (0..12).find_map(|offset| {
@@ -6545,7 +6566,7 @@ impl Match {
     }
 }
 
-fn ctf_weapon_destination(
+fn weapon_pickup_destination(
     navigation: &Navigation,
     map: &Map,
     fighter: &mut Fighter,
@@ -9015,6 +9036,21 @@ mod tests {
         game.step(&mut map, Command::default(), 1.0 / 120.0);
         assert!(game.finished);
         assert_eq!(game.winner(), Some(0));
+        assert_eq!(game.hud_state(&map, 1.0).team, Some(0));
+        let original = game.player_view(&map);
+        game.step(
+            &mut map,
+            Command {
+                look: [0.6, 0.2],
+                ..Command::default()
+            },
+            1.0 / 120.0,
+        );
+        let turned = game.player_view(&map);
+        assert!(distance_squared(turned.position, original.position) > 100.0);
+        let subject = game.fighters[0].walker.position + Vec3(0.0, 0.0, 14.0);
+        assert!(turned.look_direction().dot(unit(subject - turned.position)) > 0.99);
+        assert!(game.finished);
 
         let mut game = new_match(&map, Mode::LastManStanding, 1);
         game.time = 2.0;
@@ -11270,6 +11306,57 @@ mod tests {
         assert!(game.fighters[0].hammer_charge.is_none());
         assert!(game.fighters[0].walker.velocity().2 > 100.0);
         assert!(!game.hammer_effects.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local GOTY data"]
+    fn deck16_team_bots_leave_spawn_and_collect_supplies() {
+        let mut map = arena();
+        let mut game = Match::new(
+            &map,
+            6,
+            Rules {
+                mode: Mode::TeamDeathmatch,
+                bots: 5,
+                frag_limit: 0,
+                seconds: 0,
+                ..Rules::default()
+            },
+        );
+        let starts: Vec<_> = game
+            .fighters
+            .iter()
+            .map(|bot| bot.walker.position)
+            .collect();
+        let mut moved = [false; 6];
+        let mut armed = [false; 6];
+        let mut equipped_team = [false; 2];
+        let mut team_armor = [false; 2];
+        for _ in 0..(60 * 60) {
+            game.step(&mut map, Command::default(), 1.0 / 60.0);
+            for (id, bot) in game.fighters.iter().enumerate().skip(1) {
+                moved[id] |= distance_squared(starts[id], bot.walker.position) > 100.0_f32.powi(2);
+                armed[id] |= Weapon::ALL.into_iter().any(|weapon| {
+                    weapon.switch_priority() > Weapon::Enforcer.switch_priority()
+                        && bot.inventory.owns(weapon)
+                });
+                let team = bot.team.unwrap();
+                equipped_team[team] |= armed[id];
+                team_armor[team] |= bot.armor.iter().any(|&amount| amount > 0);
+            }
+        }
+        assert!(
+            moved[1..].iter().all(|&value| value),
+            "bots leaving spawn: {moved:?}"
+        );
+        assert!(
+            equipped_team.into_iter().all(|value| value),
+            "bots arming: {armed:?}"
+        );
+        assert!(
+            team_armor.into_iter().any(|value| value),
+            "no bot picked up armor"
+        );
     }
 
     #[test]
