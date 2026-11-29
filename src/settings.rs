@@ -27,6 +27,7 @@ pub struct Settings {
     pub fullscreen: bool,
     pub resolution: usize,
     pub vsync: bool,
+    pub antialiasing: bool,
     pub intro: bool,
     pub show_fps: bool,
     pub show_decals: bool,
@@ -61,6 +62,7 @@ impl Default for Settings {
             fullscreen: false,
             resolution: 2,
             vsync: true,
+            antialiasing: true,
             intro: true,
             show_fps: false,
             show_decals: true,
@@ -168,6 +170,7 @@ impl Settings {
                 "fullscreen" => settings.fullscreen = value != 0,
                 "resolution" => settings.resolution = (value as usize).min(RESOLUTIONS.len() - 1),
                 "vsync" => settings.vsync = value != 0,
+                "antialiasing" => settings.antialiasing = value != 0,
                 "intro" => settings.intro = value != 0,
                 "show_fps" => settings.show_fps = value != 0,
                 "show_decals" => settings.show_decals = value != 0,
@@ -229,10 +232,11 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut text = format!(
-            "fullscreen={}\nresolution={}\nvsync={}\nintro={}\nshow_fps={}\nshow_decals={}\ndodging={}\ncontext_help={}\ngame_speed={}\nview_bob={}\nbot_difficulty={}\ngui_skin={}\nfov={}\nhud_scale={}\nmusic={}\neffects={}\nsensitivity={}\ninvert_mouse={}\n",
+            "fullscreen={}\nresolution={}\nvsync={}\nantialiasing={}\nintro={}\nshow_fps={}\nshow_decals={}\ndodging={}\ncontext_help={}\ngame_speed={}\nview_bob={}\nbot_difficulty={}\ngui_skin={}\nfov={}\nhud_scale={}\nmusic={}\neffects={}\nsensitivity={}\ninvert_mouse={}\n",
             u8::from(self.fullscreen),
             self.resolution,
             u8::from(self.vsync),
+            u8::from(self.antialiasing),
             u8::from(self.intro),
             u8::from(self.show_fps),
             u8::from(self.show_decals),

@@ -623,7 +623,7 @@ fn row_y(index: usize) -> i32 {
 
 const TAB_WIDTH: i32 = 68;
 const TABS: [&str; 6] = ["Video", "Audio", "Controls", "Input", "HUD", "Game"];
-const VIDEO: [&str; 8] = [
+const VIDEO: [&str; 9] = [
     "Display Mode",
     "Resolution",
     "Vertical Sync",
@@ -632,6 +632,7 @@ const VIDEO: [&str; 8] = [
     "Play Intro",
     "Show Decals",
     "GUI Skin",
+    "Antialiasing (MSAA)",
 ];
 const AUDIO: [&str; 2] = ["Music Volume", "Sound Volume"];
 const CONTROLS: [&str; 8] = [
@@ -1123,6 +1124,7 @@ impl Menu {
                 settings.gui_skin =
                     (settings.gui_skin as i32 + step).rem_euclid(GUI_SKINS.len() as i32) as usize;
             }
+            (0, 8) => settings.antialiasing = !settings.antialiasing,
             (1, 0) => adjust(&mut settings.music_volume, 10, 0, 100),
             (1, 1) => adjust(&mut settings.effects_volume, 10, 0, 100),
             (2, row) => {
@@ -1447,6 +1449,7 @@ impl Menu {
                     enabled(settings.intro),
                     enabled(settings.show_decals),
                     GUI_SKINS[settings.gui_skin].0.into(),
+                    enabled(settings.antialiasing),
                 ]
             }
             1 => vec![
@@ -1485,6 +1488,7 @@ impl Menu {
                 (0, 4) => Some(settings.show_fps),
                 (0, 5) => Some(settings.intro),
                 (0, 6) => Some(settings.show_decals),
+                (0, 8) => Some(settings.antialiasing),
                 (3, 1) => Some(settings.invert_mouse),
                 (4, 1) => Some(settings.context_help),
                 (5, 0) => Some(settings.dodging),

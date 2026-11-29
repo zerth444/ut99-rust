@@ -26,6 +26,14 @@ struct FireCloud {
     rise: u16,
 }
 
+struct FireEel {
+    position: [f32; 2],
+    velocity: [f32; 2],
+    heat: u8,
+    remaining: u8,
+    fade: u8,
+}
+
 impl Texture {
     pub(crate) fn read(package: &Package<'_>, export: &Export) -> io::Result<Self> {
         match package.object_name(export.class) {
@@ -120,12 +128,34 @@ impl Texture {
         let mut frames = Vec::with_capacity(32);
         let mut random = 0x5f4a_7c13_u32;
         let mut clouds = Vec::new();
+        let mut eels = Vec::new();
         let cloud_limit = sparks_limit.saturating_sub(count);
         let decay = u16::from(255 - heat) / 32;
-        for tick in 0..96_u8 {
+        let warmup = if sparks.iter().any(|spark| spark[0] == 16) {
+            96
+        } else {
+            64
+        };
+        for tick in 0..warmup + 32 {
             for &[kind, energy, x, y, a, b, area, speed] in sparks {
                 random = random.wrapping_mul(1664525).wrapping_add(1013904223);
                 let n = (random >> 24) as u8;
+                if kind == 16 {
+                    if eels.len() + clouds.len() < cloud_limit && n < 96 {
+                        let jitter = f32::from(n.reverse_bits()) / 255.0 - 0.5;
+                        eels.push(FireEel {
+                            position: [f32::from(x), f32::from(y)],
+                            velocity: [
+                                (f32::from(a) - 128.0) / 48.0 + jitter,
+                                (f32::from(b) - 128.0) / 48.0 - jitter,
+                            ],
+                            heat: energy,
+                            remaining: area,
+                            fade: speed,
+                        });
+                    }
+                    continue;
+                }
                 if matches!(kind, 20 | 21) {
                     if clouds.len() < cloud_limit {
                         let spread = if kind == 21 { f32::from(area) } else { 0.0 };
@@ -165,6 +195,17 @@ impl Texture {
                 cloud.heat += cloud.rise;
                 cloud.heat <= cloud.peak
             });
+            eels.retain_mut(|eel| {
+                let x = (eel.position[0].floor() as i32).rem_euclid(width as i32) as usize;
+                let y = (eel.position[1].floor() as i32).rem_euclid(height as i32) as usize;
+                field[y * width + x] = field[y * width + x].max(eel.heat);
+                for (coordinate, velocity) in eel.position.iter_mut().zip(eel.velocity) {
+                    *coordinate += velocity;
+                }
+                eel.heat = eel.heat.saturating_sub(eel.fade);
+                eel.remaining = eel.remaining.saturating_sub(1);
+                eel.remaining > 0 && eel.heat > 0
+            });
             for y in 0..height {
                 let row = ((y + usize::from(rising)) % height) * width;
                 let below = ((y + 1 + usize::from(rising)) % height) * width;
@@ -180,7 +221,7 @@ impl Texture {
                 }
             }
             std::mem::swap(&mut field, &mut next);
-            if tick >= 64 {
+            if tick >= warmup {
                 frames.push(TextureImage {
                     width,
                     height,

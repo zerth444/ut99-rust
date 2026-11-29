@@ -939,6 +939,7 @@ unsafe fn message_loop(
                             size,
                             frame.commands.as_mut().expect("GPU frame"),
                             settings.vsync,
+                            settings.antialiasing,
                         )
                         .map_err(|error| io::Error::other(format!("Presenting match: {error}")))?
                     {
@@ -1235,6 +1236,7 @@ unsafe fn message_loop(
                         size,
                         frame.commands.as_mut().expect("GPU frame"),
                         settings.vsync,
+                        settings.antialiasing,
                     )
                     .map_err(|error| io::Error::other(format!("Presenting the frame: {error}")))?;
                 if obs && !obs_announced {
@@ -1506,6 +1508,7 @@ fn run_frontend(
                     size,
                     frame.commands.as_mut().expect("GPU frame"),
                     settings.vsync,
+                    settings.antialiasing,
                 )
                 .map_err(io::Error::other)?
             {

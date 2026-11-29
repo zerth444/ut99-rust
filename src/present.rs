@@ -13,6 +13,8 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::render::commands::{DrawList, Image, LIGHTMAPS, Layer, Material, Mode, Vertex};
 
+const SCENE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const WORLD_PASSES: usize = Layer::Hud as usize + 1;
 const CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG(0);
 
 #[cfg(test)]
@@ -105,7 +107,7 @@ mod tests {
                 frame.draw(map, &Camera::from_start(map.starts[0]), 0.0);
             }
             presenter
-                .draw((320, 200), frame.commands.as_mut().unwrap(), false)
+                .draw((320, 200), frame.commands.as_mut().unwrap(), false, true)
                 .unwrap();
             let resource = unsafe {
                 presenter.textures[&LIGHTMAPS]
@@ -125,6 +127,26 @@ mod tests {
         assert_ne!(atlases[0], atlases[2]);
         assert_ne!(atlas_sizes[0], atlas_sizes[1]);
         assert_eq!(atlas_sizes[0], atlas_sizes[2]);
+
+        let face = load("local/goty/Maps/CTF-Face.unr");
+        let mut frame = Frame::hardware(&face);
+        let camera = Camera {
+            position: crate::map::Vec3(5456.0, -168.0, -1958.0),
+            pitch: -0.85,
+            yaw: 0.0,
+        };
+        for (size, antialiasing) in [((320, 200), true), ((352, 224), false)] {
+            (frame.width, frame.height) = (size.0 as usize, size.1 as usize);
+            frame.draw(&face, &camera, 0.0);
+            presenter
+                .draw(size, frame.commands.as_mut().unwrap(), false, antialiasing)
+                .unwrap();
+            assert!(presenter.reflection.is_some());
+            assert_eq!(
+                presenter.targets.as_ref().unwrap().multisample.is_some(),
+                antialiasing && presenter.multisample_supported
+            );
+        }
     }
 }
 
@@ -134,6 +156,9 @@ pub struct Presenter {
     context: ID3D11DeviceContext,
     pipeline: Pipeline,
     targets: Option<Targets>,
+    reflection: Option<ReflectionTarget>,
+    multisample_supported: bool,
+    multisample: bool,
     textures: HashMap<usize, Option<ID3D11ShaderResourceView>>,
     scene_id: u64,
     vertices: Option<ID3D11Buffer>,
@@ -144,8 +169,17 @@ pub struct Presenter {
 }
 
 struct Targets {
-    color: [Option<ID3D11RenderTargetView>; 1],
+    back: ID3D11Texture2D,
+    back_view: ID3D11RenderTargetView,
+    multisample: Option<ID3D11Texture2D>,
+    color: ID3D11RenderTargetView,
     depth: ID3D11DepthStencilView,
+}
+
+struct ReflectionTarget {
+    color: ID3D11RenderTargetView,
+    depth: ID3D11DepthStencilView,
+    texture: ID3D11ShaderResourceView,
 }
 
 impl Presenter {
@@ -197,13 +231,25 @@ impl Presenter {
             (chain, device.GetImmediateContext()?)
         };
         let pipeline = Pipeline::new(&device)?;
-        let targets = Some(Targets::new(&device, &chain, size)?);
+        let targets = Some(Targets::new(&device, &chain, size, false)?);
+        let multisample_supported = unsafe {
+            [SCENE_FORMAT, DXGI_FORMAT_D32_FLOAT]
+                .into_iter()
+                .all(|format| {
+                    device
+                        .CheckMultisampleQualityLevels(format, 2)
+                        .is_ok_and(|levels| levels > 0)
+                })
+        };
         Ok(Self {
             chain,
             device,
             context,
             pipeline,
             targets,
+            reflection: None,
+            multisample_supported,
+            multisample: false,
             textures: HashMap::new(),
             scene_id: 0,
             vertices: None,
@@ -214,8 +260,21 @@ impl Presenter {
         })
     }
 
-    pub fn draw(&mut self, size: (u32, u32), commands: &mut DrawList, vsync: bool) -> Result<bool> {
-        self.resize(size)?;
+    pub fn draw(
+        &mut self,
+        size: (u32, u32),
+        commands: &mut DrawList,
+        vsync: bool,
+        antialiasing: bool,
+    ) -> Result<bool> {
+        self.resize(size, antialiasing && self.multisample_supported)?;
+        let reflect = commands
+            .reflections
+            .iter()
+            .any(|pass| pass.batches().next().is_some());
+        if reflect && self.reflection.is_none() {
+            self.reflection = Some(ReflectionTarget::new(&self.device, size)?);
+        }
         if self.scene_id != commands.scene_id {
             // Texture addresses and the lightmap atlas only identify assets within this scene.
             self.textures.clear();
@@ -266,12 +325,6 @@ impl Presenter {
         let context = &self.context;
         let pipeline = &self.pipeline;
         unsafe {
-            context.OMSetRenderTargets(Some(&targets.color), &targets.depth);
-            context.ClearRenderTargetView(
-                targets.color[0].as_ref().unwrap(),
-                &[13.0 / 255.0, 21.0 / 255.0, 32.0 / 255.0, 1.0],
-            );
-            context.ClearDepthStencilView(&targets.depth, D3D11_CLEAR_DEPTH.0 as u32, 0.0, 0);
             context.RSSetViewports(Some(&[viewport]));
             context.RSSetState(&pipeline.raster);
             context.IASetInputLayout(&pipeline.layout);
@@ -287,23 +340,75 @@ impl Presenter {
             context.PSSetShader(&pipeline.pixel, None);
             context
                 .PSSetShaderResources(1, self.textures.get(&LIGHTMAPS).map(std::slice::from_ref));
-            let mut layer = Layer::Sky as usize;
-            let mut mode = None;
-            let mut texture = None;
-            for &(pass, material, first, count) in &self.batches {
+            let active_reflection = self.reflection.as_ref().filter(|_| reflect);
+            let split = self
+                .batches
+                .partition_point(|&(pass, _, _, _)| pass >= WORLD_PASSES);
+            context.PSSetShaderResources(2, Some(&[None]));
+            if let Some(mirror) = active_reflection {
+                self.begin_pass(&mirror.color, &mirror.depth);
+                self.draw_batches(&self.batches[..split], WORLD_PASSES, &mirror.depth, None);
+                context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+                context.PSSetShaderResources(2, Some(&[Some(mirror.texture.clone())]));
+            }
+            self.begin_pass(&targets.color, &targets.depth);
+            self.draw_batches(&self.batches[split..], 0, &targets.depth, Some(targets));
+            let status = self.chain.Present(u32::from(vsync), DXGI_PRESENT(0));
+            status.ok()?;
+            Ok(status != DXGI_STATUS_OCCLUDED)
+        }
+    }
+
+    unsafe fn begin_pass(&self, color: &ID3D11RenderTargetView, depth: &ID3D11DepthStencilView) {
+        unsafe {
+            self.context
+                .OMSetRenderTargets(Some(&[Some(color.clone())]), depth);
+            self.context
+                .ClearRenderTargetView(color, &[13.0 / 255.0, 21.0 / 255.0, 32.0 / 255.0, 1.0]);
+            self.context
+                .ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0 as u32, 0.0, 0);
+        }
+    }
+
+    unsafe fn draw_batches(
+        &self,
+        batches: &[(usize, Material, u32, u32)],
+        layer_offset: usize,
+        depth: &ID3D11DepthStencilView,
+        output: Option<&Targets>,
+    ) {
+        let context = &self.context;
+        let pipeline = &self.pipeline;
+        let mut layer = Layer::Sky as usize;
+        let mut mode = None;
+        let mut texture = None;
+        let mut unresolved = output.filter(|target| target.multisample.is_some());
+        unsafe {
+            for &(pass, material, first, count) in batches {
+                let pass = pass - layer_offset;
                 if pass != layer
                     && (pass == Layer::World as usize || pass == Layer::Weapon as usize)
                 {
-                    context.ClearDepthStencilView(
-                        &targets.depth,
-                        D3D11_CLEAR_DEPTH.0 as u32,
-                        0.0,
-                        0,
+                    context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0 as u32, 0.0, 0);
+                }
+                if pass == Layer::Hud as usize
+                    && let Some(target) = unresolved.take()
+                {
+                    self.resolve(target);
+                    context.OMSetRenderTargets(
+                        Some(&[Some(target.back_view.clone())]),
+                        None::<&ID3D11DepthStencilView>,
                     );
                 }
                 layer = pass;
                 if mode != Some(material.mode) {
                     pipeline.bind(context, material.mode);
+                    let shader = if material.mode == Mode::Mirror {
+                        &pipeline.mirror_pixel
+                    } else {
+                        &pipeline.pixel
+                    };
+                    context.PSSetShader(shader, None);
                     mode = Some(material.mode);
                 }
                 if texture != Some(material.texture) {
@@ -317,23 +422,44 @@ impl Presenter {
                 }
                 context.Draw(count, first);
             }
-            let status = self.chain.Present(u32::from(vsync), DXGI_PRESENT(0));
-            status.ok()?;
-            Ok(status != DXGI_STATUS_OCCLUDED)
+            if let Some(target) = unresolved {
+                self.resolve(target);
+            }
         }
     }
 
-    fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        if self.size != size {
+    unsafe fn resolve(&self, target: &Targets) {
+        if let Some(multisample) = &target.multisample {
             unsafe {
                 self.context
                     .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-                self.targets = None;
-                self.chain
-                    .ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, CHAIN_FLAGS)?;
+                self.context
+                    .ResolveSubresource(&target.back, 0, multisample, 0, SCENE_FORMAT);
             }
-            self.targets = Some(Targets::new(&self.device, &self.chain, size)?);
+        }
+    }
+
+    fn resize(&mut self, size: (u32, u32), multisample: bool) -> Result<()> {
+        if self.size != size || self.multisample != multisample {
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+                self.context.PSSetShaderResources(2, Some(&[None]));
+                self.targets = None;
+                if self.size != size {
+                    self.reflection = None;
+                    self.chain.ResizeBuffers(
+                        0,
+                        size.0,
+                        size.1,
+                        DXGI_FORMAT_UNKNOWN,
+                        CHAIN_FLAGS,
+                    )?;
+                }
+            }
+            self.targets = Some(Targets::new(&self.device, &self.chain, size, multisample)?);
             self.size = size;
+            self.multisample = multisample;
         }
         Ok(())
     }
@@ -342,6 +468,7 @@ impl Presenter {
         let count: usize = commands
             .passes
             .iter()
+            .chain(commands.reflections.iter())
             .flat_map(|pass| pass.batches())
             .map(|(_, v)| v.len())
             .sum();
@@ -374,7 +501,13 @@ impl Presenter {
                 .Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
             let target = mapped.pData.cast::<Vertex>();
             let mut offset = 0;
-            for (layer, pass) in commands.passes.iter().enumerate() {
+            for (layer, pass) in commands
+                .reflections
+                .iter()
+                .enumerate()
+                .map(|(layer, pass)| (layer + WORLD_PASSES, pass))
+                .chain(commands.passes.iter().enumerate())
+            {
                 for (material, vertices) in pass.batches() {
                     target
                         .add(offset)
@@ -441,46 +574,120 @@ impl Presenter {
 }
 
 impl Targets {
-    fn new(device: &ID3D11Device, chain: &IDXGISwapChain1, (w, h): (u32, u32)) -> Result<Self> {
-        let mut color = None;
-        let mut depth = None;
-        let mut depth_view = None;
-        unsafe {
-            let back = chain.GetBuffer::<ID3D11Texture2D>(0)?;
-            device.CreateRenderTargetView(&back, None, Some(&mut color))?;
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_D32_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut depth),
-            )?;
-            device.CreateDepthStencilView(
-                &depth.ok_or_else(Error::empty)?,
-                None,
-                Some(&mut depth_view),
-            )?;
-        }
+    fn new(
+        device: &ID3D11Device,
+        chain: &IDXGISwapChain1,
+        size: (u32, u32),
+        multisample: bool,
+    ) -> Result<Self> {
+        let back = unsafe { chain.GetBuffer::<ID3D11Texture2D>(0)? };
+        let back_view = render_target(device, &back)?;
+        let count = if multisample { 2 } else { 1 };
+        let multisample = if multisample {
+            Some(create_target_texture(
+                device,
+                size,
+                SCENE_FORMAT,
+                count,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )?)
+        } else {
+            None
+        };
+        let color = if let Some(source) = &multisample {
+            render_target(device, source)?
+        } else {
+            back_view.clone()
+        };
         Ok(Self {
-            color: [color],
-            depth: depth_view.ok_or_else(Error::empty)?,
+            back,
+            back_view,
+            multisample,
+            color,
+            depth: depth_target(device, size, count)?,
         })
     }
+}
+
+impl ReflectionTarget {
+    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        let image = create_target_texture(
+            device,
+            size,
+            SCENE_FORMAT,
+            1,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+        )?;
+        let mut texture = None;
+        unsafe { device.CreateShaderResourceView(&image, None, Some(&mut texture))? };
+        Ok(Self {
+            color: render_target(device, &image)?,
+            depth: depth_target(device, size, 1)?,
+            texture: texture.ok_or_else(Error::empty)?,
+        })
+    }
+}
+
+fn create_target_texture(
+    device: &ID3D11Device,
+    (w, h): (u32, u32),
+    format: DXGI_FORMAT,
+    count: u32,
+    flags: u32,
+) -> Result<ID3D11Texture2D> {
+    let mut texture = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: count,
+                    Quality: 0,
+                },
+                BindFlags: flags,
+                ..Default::default()
+            },
+            None,
+            Some(&mut texture),
+        )?;
+    }
+    texture.ok_or_else(Error::empty)
+}
+
+fn render_target(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+) -> Result<ID3D11RenderTargetView> {
+    let mut view = None;
+    unsafe { device.CreateRenderTargetView(texture, None, Some(&mut view))? };
+    view.ok_or_else(Error::empty)
+}
+
+fn depth_target(
+    device: &ID3D11Device,
+    size: (u32, u32),
+    count: u32,
+) -> Result<ID3D11DepthStencilView> {
+    let depth = create_target_texture(
+        device,
+        size,
+        DXGI_FORMAT_D32_FLOAT,
+        count,
+        D3D11_BIND_DEPTH_STENCIL.0 as u32,
+    )?;
+    let mut view = None;
+    unsafe { device.CreateDepthStencilView(&depth, None, Some(&mut view))? };
+    view.ok_or_else(Error::empty)
 }
 
 struct Pipeline {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    mirror_pixel: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     raster: ID3D11RasterizerState,
     world: [Option<ID3D11SamplerState>; 2],
@@ -498,6 +705,7 @@ impl Pipeline {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let vertex_code = shader(s!("vertex_main"), s!("vs_4_0"))?;
         let pixel_code = shader(s!("pixel_main"), s!("ps_4_0"))?;
+        let mirror_code = shader(s!("mirror_main"), s!("ps_4_0"))?;
         let attr = |semantic, index, format, offset| D3D11_INPUT_ELEMENT_DESC {
             SemanticName: semantic,
             SemanticIndex: index,
@@ -515,6 +723,7 @@ impl Pipeline {
         ];
         let mut vertex = None;
         let mut pixel = None;
+        let mut mirror_pixel = None;
         let mut layout = None;
         let mut raster = None;
         let mut screen = None;
@@ -528,12 +737,18 @@ impl Pipeline {
                 Some(&mut vertex),
             )?;
             device.CreatePixelShader(&pixel_code, None::<&ID3D11ClassLinkage>, Some(&mut pixel))?;
+            device.CreatePixelShader(
+                &mirror_code,
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut mirror_pixel),
+            )?;
             device.CreateInputLayout(&attrs, &vertex_code, Some(&mut layout))?;
             device.CreateRasterizerState(
                 &D3D11_RASTERIZER_DESC {
                     FillMode: D3D11_FILL_SOLID,
                     CullMode: D3D11_CULL_NONE,
                     DepthClipEnable: true.into(),
+                    MultisampleEnable: true.into(),
                     ..Default::default()
                 },
                 Some(&mut raster),
@@ -570,6 +785,7 @@ impl Pipeline {
         Ok(Self {
             vertex: vertex.ok_or_else(Error::empty)?,
             pixel: pixel.ok_or_else(Error::empty)?,
+            mirror_pixel: mirror_pixel.ok_or_else(Error::empty)?,
             layout: layout.ok_or_else(Error::empty)?,
             raster: raster.ok_or_else(Error::empty)?,
             world: [
@@ -600,7 +816,7 @@ impl Pipeline {
 
     fn bind(&self, context: &ID3D11DeviceContext, mode: Mode) {
         let (depth, blend, samplers) = match mode {
-            Mode::World => (&self.depth_write, None, &self.world),
+            Mode::World | Mode::Mirror => (&self.depth_write, None, &self.world),
             Mode::SkyMask => (&self.depth_write, Some(&self.no_color), &self.world),
             Mode::Modulated => (&self.depth_read, Some(&self.modulated), &self.world),
             Mode::Flash | Mode::Ink => (&self.depth_off, Some(&self.flash), &self.ui),

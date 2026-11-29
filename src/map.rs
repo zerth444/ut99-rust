@@ -48,6 +48,8 @@ impl Mul<f32> for Vec3 {
     }
 }
 
+pub(crate) const PF_MIRRORED: u32 = 0x0800_0000;
+
 pub struct Face {
     pub vertices: Vec<Vec3>,
     pub mesh_triangle: Option<usize>,
@@ -1031,6 +1033,18 @@ fn read_bsp(
             normal,
             color: surface.color,
         };
+        if normal.2 > 0.99
+            && !in_sky
+            && path
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("CTF-Face.unr"))
+            && package
+                .object_name(surface.material)
+                .is_some_and(|name| name.eq_ignore_ascii_case("sFloorc"))
+        {
+            face.flags |= PF_MIRRORED | 4;
+        }
         if path.is_some()
             && face.flags & 0x0040_0000 == 0
             && let Some(index) = usize::try_from(surface.lightmap)

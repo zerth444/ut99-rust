@@ -10,6 +10,7 @@ pub enum Mode {
     World,
     SkyMask,
     Modulated,
+    Mirror,
     Flash,
     Ink,
     ScreenDepth,
@@ -93,7 +94,7 @@ impl Pass {
     }
 
     fn push(&mut self, material: Material, vertices: &[Vertex]) {
-        if matches!(material.mode, Mode::World | Mode::SkyMask) {
+        if matches!(material.mode, Mode::World | Mode::SkyMask | Mode::Mirror) {
             self.geometry
                 .entry(material)
                 .or_default()
@@ -116,6 +117,8 @@ impl Pass {
 pub struct DrawList {
     pub scene_id: u64,
     pub passes: [Pass; 5],
+    pub reflections: [Pass; 3],
+    pub(super) reflecting: bool,
     pub uploads: Vec<(usize, Image, bool)>,
     pub lightmap_updates: Vec<LightmapUpdate>,
     seen: HashSet<usize>,
@@ -131,6 +134,8 @@ impl DrawList {
         Self {
             scene_id: NEXT_SCENE.fetch_add(1, Ordering::Relaxed),
             passes: Default::default(),
+            reflections: Default::default(),
+            reflecting: false,
             uploads: vec![
                 (
                     WHITE,
@@ -151,7 +156,7 @@ impl DrawList {
     }
 
     pub(super) fn clear(&mut self) {
-        for pass in &mut self.passes {
+        for pass in self.passes.iter_mut().chain(&mut self.reflections) {
             pass.clear();
         }
     }
@@ -177,7 +182,12 @@ impl DrawList {
     }
 
     pub(super) fn push(&mut self, material: Material, vertices: &[Vertex]) {
-        self.passes[self.layer as usize].push(material, vertices);
+        let layer = self.layer as usize;
+        if self.reflecting {
+            self.reflections[layer].push(material, vertices);
+        } else {
+            self.passes[layer].push(material, vertices);
+        }
     }
 
     pub(super) fn lighting(&self, lightmap: &Lightmap) -> Option<([f32; 4], [f32; 4])> {

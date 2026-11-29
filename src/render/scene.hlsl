@@ -1,5 +1,6 @@
 Texture2D Surface : register(t0);
 Texture2D Lightmaps : register(t1);
+Texture2D Reflection : register(t2);
 SamplerState SurfaceSampler : register(s0);
 SamplerState LightSampler : register(s1);
 
@@ -50,4 +51,15 @@ float4 pixel_main(Fragment input) : SV_Target {
         lighting = lerp(0.62, 1.0, saturate(input.inverseDepth * 680.0));
     }
     return float4(saturate(texel.rgb * input.color.rgb * lighting), 1.0);
+}
+
+float4 mirror_main(Fragment input) : SV_Target {
+    uint width, height;
+    Reflection.GetDimensions(width, height);
+    float2 uv = input.position.xy / float2(width, height);
+    float3 reflected = Reflection.Sample(LightSampler, uv).rgb;
+    // Alpha carries the authored material's contribution for translucent mirrors.
+    float tint = input.color.a;
+    input.color.a = 0.0;
+    return float4(lerp(reflected, pixel_main(input).rgb, tint), 1.0);
 }

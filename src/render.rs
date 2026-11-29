@@ -349,6 +349,43 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Reflection {
+    normal: Vec3,
+    distance: f32,
+    view: View,
+}
+
+impl Reflection {
+    fn new(view: View, normal: Vec3, distance: f32) -> Self {
+        let reflect = |direction: Vec3| direction - normal * (2.0 * normal.dot(direction));
+        Self {
+            normal,
+            distance,
+            view: View {
+                eye: view.eye - normal * (2.0 * (normal.dot(view.eye) - distance)),
+                right: reflect(view.right),
+                up: reflect(view.up),
+                forward: reflect(view.forward),
+            },
+        }
+    }
+
+    fn contains(&self, face: &Face) -> bool {
+        face.flags & crate::map::PF_MIRRORED != 0
+            && face.normal.dot(self.normal) > 0.999
+            && (self.normal.dot(face.vertices[0]) - self.distance).abs() < 0.05
+    }
+
+    fn clip_distance(&self, point: Vec3) -> f32 {
+        self.normal.dot(self.view.eye)
+            + self.normal.dot(self.view.right) * point.0
+            + self.normal.dot(self.view.up) * point.1
+            + self.normal.dot(self.view.forward) * point.2
+            - self.distance
+    }
+}
+
 pub struct Frame {
     pub pixels: Vec<u32>,
     depth: Vec<f32>,
@@ -358,6 +395,8 @@ pub struct Frame {
     pub commands: Option<DrawList>,
     zoom: f32,
     roll: f32,
+    reflection: Option<Reflection>,
+    reflecting: bool,
     animated_lightmaps: HashMap<usize, CachedLightmap>,
     burst_lights: Vec<crate::light::BurstLight>,
     burst_lightmaps: HashMap<usize, (std::sync::Arc<crate::light::Lightmap>, Vec<[f32; 3]>)>,
@@ -379,6 +418,8 @@ impl Frame {
             commands: None,
             zoom: 1.0,
             roll: 0.0,
+            reflection: None,
+            reflecting: false,
             animated_lightmaps: HashMap::new(),
             burst_lights: Vec::new(),
             burst_lightmaps: HashMap::new(),
@@ -395,6 +436,8 @@ impl Frame {
             commands: Some(DrawList::new(map)),
             zoom: 1.0,
             roll: 0.0,
+            reflection: None,
+            reflecting: false,
             animated_lightmaps: HashMap::new(),
             burst_lights: Vec::new(),
             burst_lightmaps: HashMap::new(),
@@ -536,16 +579,102 @@ impl Frame {
         }
         self.update_lighting(map, time);
         self.update_burst_lighting(map);
+        let world_view = self.camera_view(camera);
+        self.reflection = self
+            .commands
+            .as_ref()
+            .and_then(|_| self.find_reflection(map, world_view));
+        if let Some(reflection) = self.reflection {
+            self.with_reflection(|frame| {
+                frame.draw_scene_pass(map, reflection.view, time, static_turrets)
+            });
+        }
+        self.draw_scene_pass(map, world_view, time, static_turrets);
+    }
+
+    fn find_reflection(&self, map: &Map, view: View) -> Option<Reflection> {
+        let [width, height] = [self.width as f32, self.height as f32];
+        let mut best = None;
+        let mut largest = 12.0;
+        let mut clipped = Vec::new();
+        for face in &map.faces {
+            if face.flags & crate::map::PF_MIRRORED == 0 || face.sky {
+                continue;
+            }
+            let distance = face.normal.dot(face.vertices[0]);
+            let from = face.normal.dot(view.eye) - distance;
+            if !(0.5..6000.0).contains(&from) {
+                continue;
+            }
+            let polygon = face
+                .vertices
+                .iter()
+                .map(|&p| Vertex::point(view.point(p)))
+                .collect::<Vec<_>>();
+            clipped.clear();
+            clip_near(&polygon, &mut clipped);
+            if clipped.len() < 3 {
+                continue;
+            }
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0.0_f32, 0.0_f32);
+            for &vertex in &clipped {
+                let p = project(vertex, self.width, self.height, self.zoom).position;
+                min_x = min_x.min(p.0);
+                min_y = min_y.min(p.1);
+                max_x = max_x.max(p.0);
+                max_y = max_y.max(p.1);
+            }
+            let area = (max_x.min(width) - min_x.max(0.0)).max(0.0)
+                * (max_y.min(height) - min_y.max(0.0)).max(0.0);
+            if area <= largest {
+                continue;
+            }
+            let center = face
+                .vertices
+                .iter()
+                .copied()
+                .fold(Vec3::default(), |sum, p| sum + p)
+                * (1.0 / face.vertices.len() as f32);
+            if std::iter::once(center)
+                .chain(face.vertices.iter().copied())
+                .all(|point| {
+                    map.collision
+                        .ray(view.eye, point + face.normal * 2.0 - view.eye)
+                        .is_some()
+                })
+            {
+                continue;
+            }
+            largest = area;
+            best = Some(Reflection::new(view, face.normal, distance));
+        }
+        best
+    }
+
+    fn with_reflection(&mut self, draw: impl FnOnce(&mut Self)) {
+        let Some(commands) = &mut self.commands else {
+            return;
+        };
+        let layer = commands.layer;
+        commands.reflecting = true;
+        self.reflecting = true;
+        draw(self);
+        self.reflecting = false;
+        if let Some(commands) = &mut self.commands {
+            commands.reflecting = false;
+            commands.layer = layer;
+        }
+    }
+
+    fn draw_scene_pass(&mut self, map: &Map, world_view: View, time: f32, static_turrets: bool) {
         if let Some(sky) = &map.sky {
             self.layer(Layer::Sky);
-            let sky_camera = Camera {
-                position: sky.position,
-                yaw: camera.yaw,
-                pitch: camera.pitch,
-            };
             let angles = sky.rotation + sky.rotation_rate * time;
             let rotate = |axis| crate::mover::rotate(axis, angles);
-            let mut view = self.camera_view(&sky_camera);
+            let mut view = View {
+                eye: sky.position,
+                ..world_view
+            };
             view.right = rotate(view.right);
             view.up = rotate(view.up);
             view.forward = rotate(view.forward);
@@ -564,9 +693,9 @@ impl Frame {
         }
         self.layer(Layer::World);
         self.clear();
-        self.draw_faces(&map.faces, camera, time, false);
+        self.draw_faces_in_view(&map.faces, &world_view, time, false, None, None);
         for mover in &map.movers {
-            let view = self.mover_view(camera, mover);
+            let view = self.mover_view(world_view, mover);
             self.draw_lit_faces(
                 &mover.faces,
                 &view,
@@ -589,13 +718,11 @@ impl Frame {
                     .iter()
                     .find(|mover| mover.attach_tag == Some(tag))
             });
-            let view = parent.map_or_else(
-                || self.camera_view(camera),
-                |mover| self.mover_view(camera, mover),
-            );
+            let view =
+                parent.map_or_else(|| world_view, |mover| self.mover_view(world_view, mover));
             self.draw_prop(map, prop, view, time, parent);
         }
-        let view = self.camera_view(camera);
+        let view = world_view;
         if static_turrets && let Some(assault) = &map.assault {
             for turret in &assault.turrets {
                 self.draw_turret(
@@ -652,7 +779,7 @@ impl Frame {
             if position.2 < NEAR
                 || map
                     .collision
-                    .ray(camera.position, world - camera.position)
+                    .ray(world_view.eye, world - world_view.eye)
                     .is_some_and(|hit| {
                         let gap = world - hit;
                         gap.dot(gap) > 16.0
@@ -756,8 +883,7 @@ impl Frame {
         );
     }
 
-    fn mover_view(&self, camera: &Camera, mover: &crate::mover::Mover) -> View {
-        let mut view = self.camera_view(camera);
+    fn mover_view(&self, mut view: View, mover: &crate::mover::Mover) -> View {
         view.eye = view.eye - mover.offset;
         if mover.is_rotated() {
             let [x, y, z] = [
@@ -828,6 +954,11 @@ impl Frame {
             game.scene_time(),
             game.mode() != crate::game::deathmatch::Mode::Assault,
         );
+        if let Some(reflection) = self.reflection {
+            self.with_reflection(|frame| {
+                frame.draw_reflected_fighters(map, game, reflection.view, body_blend)
+            });
+        }
         self.layer(Layer::World);
         let view = self.camera_view(camera);
         let zoom = self.zoom;
@@ -985,8 +1116,6 @@ impl Frame {
                         continue;
                     };
                     Some(skin)
-                } else if fighter.health > 0 && fighter.amp_left(game.time) > 0.0 {
-                    map.powerups.amp_skin.as_deref()
                 } else {
                     None
                 };
@@ -1047,6 +1176,11 @@ impl Frame {
                     Some(ModelLighting::Actor(&lighting)),
                     tween,
                 );
+                let weapon_skin = if fighter.amp_left(game.time) > 0.0 {
+                    map.powerups.amp_skin.as_deref()
+                } else {
+                    skin
+                };
                 if fighter.health > 0
                     && fighter.has_weapon()
                     && let Some(art) = map.arsenal.get(&fighter.weapon)
@@ -1069,10 +1203,10 @@ impl Frame {
                             game.time,
                             false,
                             firing,
-                            skin.map(|_| 1.0),
+                            weapon_skin.map(|_| 1.0),
                             &[],
                             None,
-                            skin,
+                            weapon_skin,
                             None,
                             Some(ModelLighting::Actor(&lighting)),
                             None,
@@ -1274,6 +1408,49 @@ impl Frame {
             self.draw_scope(map, player.weapon);
         } else if (hud.crosshair_visible && map.hud.crosshair.is_none()) || piloting {
             self.draw_crosshair();
+        }
+    }
+
+    fn draw_reflected_fighters(
+        &mut self,
+        map: &Map,
+        game: &crate::game::deathmatch::Match,
+        view: View,
+        body_blend: f32,
+    ) {
+        self.layer(Layer::World);
+        self.draw_flags(map, &view, game.time, game.flag_models(map, body_blend));
+        for (id, fighter) in game.fighters.iter().enumerate() {
+            let Some((pose, tween)) =
+                fighter.rendered_pose(map, id, game.time, (1.0 - body_blend) / 120.0)
+            else {
+                continue;
+            };
+            let (position, yaw) = fighter.body_transform(body_blend);
+            let model = view.in_model(position, Vec3(yaw.cos(), yaw.sin(), 0.0), 1.0);
+            let palette = fighter.character(map).map(|(character, model)| {
+                (
+                    model.slots.as_slice(),
+                    &character.skins[fighter.team.unwrap_or(2)],
+                )
+            });
+            let skin = (fighter.invis_left(game.time) > 0.0 && game.time - fighter.fired_at > 0.42)
+                .then_some(map.powerups.invis_skin.as_deref())
+                .flatten();
+            self.draw_model_faces(
+                pose.current,
+                &model,
+                game.time,
+                false,
+                Some(pose),
+                skin.map(|_| 1.0),
+                &[],
+                None,
+                skin,
+                palette,
+                None,
+                tween,
+            );
         }
     }
 
@@ -2430,21 +2607,6 @@ impl Frame {
         self.depth.fill(0.0);
     }
 
-    fn draw_faces(&mut self, faces: &[Face], camera: &Camera, time: f32, sky: bool) {
-        self.draw_faces_blended(faces, camera, time, sky, None);
-    }
-
-    fn draw_faces_blended(
-        &mut self,
-        faces: &[Face],
-        camera: &Camera,
-        time: f32,
-        sky: bool,
-        pose: Option<crate::game::Pose<'_>>,
-    ) {
-        self.draw_faces_in_view(faces, &self.camera_view(camera), time, sky, pose, None);
-    }
-
     fn camera_view(&self, camera: &Camera) -> View {
         let mut view = View::camera(camera);
         if self.roll != 0.0 {
@@ -2503,6 +2665,15 @@ impl Frame {
         lighting: Option<ModelLighting<'_>>,
         actor_tween: Option<(crate::game::Pose<'_>, f32)>,
     ) {
+        let reflect_clip = self.reflection.filter(|_| {
+            self.reflecting
+                && !sky
+                && self
+                    .commands
+                    .as_ref()
+                    .is_some_and(|commands| !matches!(commands.layer, Layer::Sky))
+        });
+        let mut plane_clipped = Vec::new();
         let mut transformed = Vec::new();
         let mut clipped = Vec::new();
         let vertex_key = |Vec3(x, y, z): Vec3| [x.to_bits(), y.to_bits(), z.to_bits()];
@@ -2525,6 +2696,9 @@ impl Frame {
         });
 
         for face in faces.iter().filter(|face| face.sky == sky) {
+            if reflect_clip.is_some_and(|mirror| mirror.contains(face)) {
+                continue;
+            }
             let assigned = palette.and_then(|(slots, textures)| {
                 textures.get(*slots.get(face.mesh_triangle?)?)?.as_deref()
             });
@@ -2607,8 +2781,20 @@ impl Frame {
             if transformed.iter().all(|p| p.position.2 < NEAR) {
                 continue;
             }
+            let polygon = if let Some(reflection) = reflect_clip {
+                plane_clipped.clear();
+                clip_polygon_by(&transformed, &mut plane_clipped, |v| {
+                    reflection.clip_distance(v.position) - 0.05
+                });
+                if plane_clipped.len() < 3 {
+                    continue;
+                }
+                &plane_clipped
+            } else {
+                &transformed
+            };
             clipped.clear();
-            clip_near(&transformed, &mut clipped);
+            clip_near(polygon, &mut clipped);
             if clipped.len() < 3 {
                 continue;
             }
@@ -2734,7 +2920,9 @@ impl Frame {
                 })
         });
         let modulated = flags & MODULATED != 0;
-        let translucent = flags & 4 != 0;
+        let reflective =
+            !self.reflecting && self.reflection.is_some_and(|mirror| mirror.contains(face));
+        let translucent = flags & 4 != 0 && flags & crate::map::PF_MIRRORED == 0;
         if let Some(commands) = &mut self.commands {
             let dimensions = [self.width, self.height];
             if [a, b, c].iter().all(|p| p.0 < 0.0)
@@ -2745,7 +2933,9 @@ impl Frame {
                 return;
             }
             let (id, [tw, th]) = commands.texture(texture);
-            let mode = if flags & 0x80 != 0 {
+            let mode = if reflective {
+                Mode::Mirror
+            } else if flags & 0x80 != 0 {
                 Mode::SkyMask
             } else if modulated {
                 Mode::Modulated
@@ -2779,7 +2969,13 @@ impl Frame {
                 face.color.map(|c| c / 255.0)
             };
             let [r, g, b] = std::array::from_fn(|i| base[i] * tint[i]);
-            let mask = if flags & 2 != 0 { 0.25 } else { 0.0 };
+            let mask = if reflective {
+                if flags & 4 != 0 { 0.74 } else { 0.0 }
+            } else if flags & 2 != 0 {
+                0.25
+            } else {
+                0.0
+            };
             let vertices = [va, vb, vc].map(|v| {
                 let z = v.position.2;
                 let [du, dv, ou, ov] = light_transform;
@@ -3003,12 +3199,21 @@ fn blend_light(source: u32, destination: u32) -> u32 {
 }
 
 fn clip_near(vertices: &[Vertex], clipped: &mut Vec<Vertex>) {
-    let mut previous = vertices[vertices.len() - 1];
+    clip_polygon_by(vertices, clipped, |vertex| vertex.position.2 - NEAR);
+}
+
+fn clip_polygon_by(
+    vertices: &[Vertex],
+    clipped: &mut Vec<Vertex>,
+    distance: impl Fn(Vertex) -> f32,
+) {
+    let Some(&last) = vertices.last() else { return };
+    let mut previous = last;
+    let mut previous_side = distance(previous);
     for &current in vertices {
-        let z = current.position.2;
-        let prev_z = previous.position.2;
-        if (prev_z >= NEAR) != (z >= NEAR) {
-            let fraction = (NEAR - prev_z) / (z - prev_z);
+        let side = distance(current);
+        if (previous_side >= 0.0) != (side >= 0.0) {
+            let fraction = previous_side / (previous_side - side);
             clipped.push(Vertex {
                 position: previous.position + (current.position - previous.position) * fraction,
                 u: previous.u + (current.u - previous.u) * fraction,
@@ -3018,10 +3223,11 @@ fn clip_near(vertices: &[Vertex], clipped: &mut Vec<Vertex>) {
                 }),
             });
         }
-        if z >= NEAR {
+        if side >= 0.0 {
             clipped.push(current);
         }
         previous = current;
+        previous_side = side;
     }
 }
 
@@ -3195,6 +3401,67 @@ mod muzzle_tests {
     use super::*;
     use crate::game::deathmatch::{Match, Mode, Rules};
     use crate::package::Package;
+
+    #[test]
+    #[ignore = "requires stock Facing Worlds geometry and Damage Amplifier art"]
+    fn facing_worlds_reflects_the_room_and_damage_amp_keeps_the_weapon_visible() {
+        let path = Path::new("local/goty/Maps/CTF-Face.unr");
+        let bytes = std::fs::read(path).unwrap();
+        let map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
+        let camera = Camera {
+            position: Vec3(5456.0, -168.0, -1958.0),
+            pitch: -0.85,
+            yaw: 0.0,
+        };
+        let mut hardware = Frame::hardware(&map);
+        hardware.draw_scene(&map, &camera, 0.0, false);
+        let commands = hardware.commands.as_ref().unwrap();
+        assert!(
+            commands.passes[Layer::World as usize]
+                .batches()
+                .any(|(material, _)| material.mode == crate::render::commands::Mode::Mirror)
+        );
+        assert!(
+            commands.reflections[Layer::World as usize]
+                .batches()
+                .next()
+                .is_some()
+        );
+
+        let kind = Weapon::Shock;
+        let art = &map.arsenal[&kind];
+        let pose = art.primary_motion.sample(0.0).unwrap();
+        let sample = |skin, time| {
+            let mut frame = Frame::new();
+            frame.draw_weapon_view(
+                &map,
+                &camera,
+                kind,
+                art,
+                pose,
+                None,
+                time,
+                None,
+                skin,
+                Vec3::default(),
+            );
+            frame
+                .pixels
+                .iter()
+                .filter(|&&p| p & 0xff > 32 || (p >> 8) & 0xff > 32 || (p >> 16) & 0xff > 32)
+                .count()
+        };
+        let normal = sample(None, 0.0);
+        assert!(normal > 100);
+        let amp = map.powerups.amp_skin.as_deref().unwrap();
+        for time in [0.0, 0.2, 0.4] {
+            let visible = sample(Some(amp), time);
+            assert!(
+                visible * 3 > normal,
+                "only {visible} visible amp pixels vs {normal} normal pixels at {time}"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires stock Facing Worlds textures and lightmaps"]
