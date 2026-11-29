@@ -36,6 +36,14 @@ struct FireEel {
 
 impl Texture {
     pub(crate) fn read(package: &Package<'_>, export: &Export) -> io::Result<Self> {
+        #[cfg(windows)]
+        if package.object_name(export.class) == Some("ScriptedTexture")
+            && package
+                .name(export.name)?
+                .eq_ignore_ascii_case("FlakAmmoled")
+        {
+            return Self::read_flak_counter(package, export);
+        }
         match package.object_name(export.class) {
             Some("FireTexture") => return Self::read_fire(package, export),
             Some("WaveTexture") => return Self::read_wave(package, export),
@@ -472,6 +480,80 @@ impl Texture {
     pub fn image(&self, time: f32) -> &TextureImage {
         let frame = (time * self.rate).floor() as usize % self.frames.len();
         &self.frames[frame]
+    }
+
+    pub(crate) fn weapon_image(&self, time: f32, ammo: Option<u16>) -> &TextureImage {
+        if self.rate == 0.0 {
+            return &self.frames[usize::from(ammo.unwrap_or(0)).min(self.frames.len() - 1)];
+        }
+        self.image(time)
+    }
+
+    #[cfg(windows)]
+    fn read_flak_counter(package: &Package<'_>, export: &Export) -> io::Result<Self> {
+        let font = crate::frontend::font::MenuFont::load(package, "LEDFont2")?;
+        let mut props = package.properties(export)?;
+        let mut source = 0;
+        let mut width = 64;
+        let mut height = 32;
+        while let Some((name, mut value)) = props.next()? {
+            match name {
+                "SourceTexture" => source = value.compact()?,
+                "USize" => width = (value.u32()? as usize).clamp(1, 256),
+                "VSize" => height = (value.u32()? as usize).clamp(1, 256),
+                _ => {}
+            }
+        }
+        let mut base =
+            read_source_image(package, source, &HashMap::new()).unwrap_or_else(|_| TextureImage {
+                width,
+                height,
+                pixels: vec![0; width * height],
+                palette: vec![[12.0, 3.0, 3.0]],
+                opaque: true,
+            });
+        if !base.opaque {
+            base.palette[0] = [12.0, 3.0, 3.0];
+            base.opaque = true;
+        }
+        let mut hits = [0usize; 256];
+        for &pixel in &base.pixels {
+            hits[pixel as usize] += 1;
+        }
+        let red = hits
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, count)| count)
+            .unwrap()
+            .0;
+        base.palette.resize(256, [0.0; 3]);
+        base.palette[red] = [255.0, 0.0, 0.0];
+        let frames = (0..=50)
+            .map(|ammo| {
+                let mut image = base.clone();
+                let mut x = 30;
+                for (texture, [u, v, w, h]) in font.glyphs(&format!("{ammo:03}")) {
+                    let glyph = texture.image(0.0);
+                    for dy in 0..(h as usize).min(image.height.saturating_sub(10)) {
+                        for dx in 0..(w as usize).min(image.width.saturating_sub(x)) {
+                            if glyph
+                                .sample(u as f32 + dx as f32, v as f32 + dy as f32, true)
+                                .is_some_and(|rgb| rgb[0] > 0.0)
+                            {
+                                image.pixels[(10 + dy) * image.width + x + dx] = red as u8;
+                            }
+                        }
+                    }
+                    x += w as usize + 1;
+                }
+                image
+            })
+            .collect();
+        Ok(Self {
+            frames,
+            rate: 0.0,
+            poly_flags: 0,
+        })
     }
 
     pub fn image_once(&self, progress: f32) -> &TextureImage {

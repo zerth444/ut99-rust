@@ -1420,8 +1420,12 @@ pub fn load(
                 let transform =
                     |point| rotate(product(point - mesh.origin, mesh.scale), mesh.rotation);
                 if let Some(Vec3(x, y, z)) = visual.player_offset {
-                    // Raise the Flak view mesh so its larger projection keeps the muzzle in frame.
-                    let z = if weapon == Weapon::Flak { z + 0.40 } else { z };
+                    // Bring the Flak mesh back toward the eye and keep the muzzle in frame.
+                    let (x, z) = if weapon == Weapon::Flak {
+                        (x - 0.22, z + 0.20)
+                    } else {
+                        (x, z)
+                    };
                     let offset = Vec3(
                         x,
                         if offhand || matches!(weapon, Weapon::Redeemer | Weapon::Translocator) {

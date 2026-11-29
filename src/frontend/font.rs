@@ -54,7 +54,10 @@ impl MenuFont {
         Ok(Self { pages })
     }
 
-    fn glyphs<'a>(&'a self, label: &'a str) -> impl Iterator<Item = (&'a Texture, [u32; 4])> + 'a {
+    pub(crate) fn glyphs<'a>(
+        &'a self,
+        label: &'a str,
+    ) -> impl Iterator<Item = (&'a Texture, [u32; 4])> + 'a {
         label.chars().filter_map(|ch| {
             let ch = if ch as u32 <= 255 {
                 ch as u32

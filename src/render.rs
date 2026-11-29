@@ -164,6 +164,7 @@ impl ActorLighting<'_> {
 }
 
 struct WeaponLighting<'a> {
+    ammo: Option<u16>,
     camera: &'a Camera,
     lights: Vec<&'a crate::light::Light>,
     ambient: [f32; 3],
@@ -1361,6 +1362,7 @@ impl Frame {
                     tween,
                     game.time,
                     muzzle(weapon, right_fired),
+                    player.ammo(),
                     skin,
                     walk_bob,
                 );
@@ -1375,6 +1377,7 @@ impl Frame {
                         tween,
                         game.time,
                         muzzle(left, player.enforcer_hand_shot(1).0),
+                        player.ammo(),
                         skin,
                         walk_bob,
                     );
@@ -1631,6 +1634,7 @@ impl Frame {
         tween: Option<(crate::game::Pose<'_>, f32)>,
         time: f32,
         flash_index: Option<usize>,
+        ammo: Option<u16>,
         skin: Option<&crate::texture::Texture>,
         walk_bob: Vec3,
     ) {
@@ -1661,6 +1665,7 @@ impl Frame {
         self.depth.fill(0.0);
         self.layer(Layer::Weapon);
         let lighting = WeaponLighting {
+            ammo,
             camera,
             lights: map
                 .scene_lights
@@ -1894,6 +1899,7 @@ impl Frame {
                 None,
                 time,
                 (game.muzzle > game.time).then_some(game.shots as usize),
+                game.ammo(),
                 skin,
                 game.walk_bob,
             );
@@ -2850,7 +2856,10 @@ impl Frame {
                     face.pan[1] * uv_scale.1 + v_pan,
                 ]
             };
-            let texture = texture.map(|texture| texture.image(time));
+            let texture = texture.map(|texture| match lighting {
+                Some(ModelLighting::Weapon(weapon)) => texture.weapon_image(time, weapon.ammo),
+                _ => texture.image(time),
+            });
             let a = project(clipped[0], self.width, self.height, self.zoom);
             for pair in clipped[1..].windows(2) {
                 self.triangle(
@@ -3273,11 +3282,12 @@ fn weapon_bob(weapon: &crate::game::WeaponAssets, walk: Vec3) -> Vec3 {
 }
 
 fn weapon_view_zoom(weapon: Weapon, width: usize, height: usize) -> f32 {
-    if matches!(weapon, Weapon::Flak | Weapon::Pulse) {
+    if weapon == Weapon::Pulse {
         // UE1's 90-degree overlay projection at 4:3, scaled to the viewport height.
         return (height as f32 * (2.0 / 3.0)) / focal_length(width, height);
     }
     let vertical_focal = match weapon {
+        Weapon::Flak => height as f32 * 0.62,
         Weapon::Translocator => height as f32 * 0.62,
         Weapon::Bio | Weapon::Rocket => height as f32 * (2.0 / 3.0),
         Weapon::Hammer => height as f32 * 0.80,
@@ -3444,6 +3454,7 @@ mod muzzle_tests {
                 pose,
                 None,
                 time,
+                None,
                 None,
                 skin,
                 Vec3::default(),
@@ -3619,7 +3630,9 @@ mod muzzle_tests {
             for fraction in [0.0, 0.5, 1.0] {
                 let pose = motion.sample(fraction / motion.rate).unwrap();
                 let mut unlit = Frame::new();
-                unlit.draw_weapon_view(&map, &camera, kind, art, pose, None, 0.0, None, None, bob);
+                unlit.draw_weapon_view(
+                    &map, &camera, kind, art, pose, None, 0.0, None, None, None, bob,
+                );
                 let mut flash = Frame::new();
                 flash.draw_weapon_view(
                     &map,
@@ -3630,6 +3643,7 @@ mod muzzle_tests {
                     None,
                     0.0,
                     Some(0),
+                    None,
                     None,
                     bob,
                 );
@@ -3662,6 +3676,7 @@ mod muzzle_tests {
                     None,
                     0.0,
                     Some(0),
+                    None,
                     None,
                     bob,
                 );
@@ -3790,6 +3805,23 @@ mod muzzle_tests {
         let map = Map::load(&Package::read(&bytes).unwrap(), Some(path)).unwrap();
         for weapon in Weapon::ALL {
             let art = &map.arsenal[&weapon];
+            if weapon == Weapon::Flak {
+                let counter = art
+                    .view
+                    .iter()
+                    .filter_map(|face| face.texture.as_deref())
+                    .find(|texture| {
+                        !std::ptr::eq(
+                            texture.weapon_image(0.0, Some(29)),
+                            texture.weapon_image(0.0, Some(28)),
+                        )
+                    })
+                    .expect("textured Flak ammo panel");
+                let before = counter.weapon_image(0.0, Some(29)).bgra();
+                let after = counter.weapon_image(0.0, Some(28)).bgra();
+                assert!(before.contains(&0xffff0000));
+                assert_ne!(before, after);
+            }
             let rest = crate::game::Pose {
                 current: &art.view,
                 next: &art.view,
