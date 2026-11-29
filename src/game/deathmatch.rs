@@ -5535,6 +5535,9 @@ impl Match {
                 }
             });
         let carrying_flag = self.objectives.carries_flag(id);
+        let flag_span = map.flag_bases[0]
+            .zip(map.flag_bases[1])
+            .map_or(0.0, |(a, b)| distance_squared(a, b));
         let face_tactics = self.rules.mode == Mode::CaptureTheFlag && map.is_facing_worlds();
         let defending = face_tactics
             && self.objectives.flags_home()
@@ -5638,6 +5641,9 @@ impl Match {
         }
         let fighter = &self.fighters[id];
         let eye = fighter.camera(map);
+        let enemy_carrier = fighter
+            .team
+            .and_then(|team| self.objectives.enemy_flag_carrier(team));
         let continuing = fighter.bot.target;
         let tracked_alive = continuing.is_some_and(|target| {
             self.fighters[target].health > 0 && !allied(fighter.team, self.fighters[target].team)
@@ -5683,7 +5689,9 @@ impl Match {
             })
             .min_by(|a, b| {
                 let score = |id, distance| {
-                    if Some(id) == continuing {
+                    if Some(id) == enemy_carrier {
+                        distance * 0.32
+                    } else if Some(id) == continuing {
                         distance * 0.55
                     } else {
                         distance
@@ -5694,6 +5702,7 @@ impl Match {
             .filter(|&(next, _, _, distance, _)| {
                 !tracked_alive
                     || continuing == Some(next)
+                    || enemy_carrier == Some(next)
                     || attacker == Some(next)
                     || fighter.bot.last_seen.is_none_or(|(point, at)| {
                         self.time - at >= 0.28
@@ -5735,7 +5744,18 @@ impl Match {
                     .as_ref()
                     .is_some_and(|round| round.completed() > 0)
         });
+        // On a long return route, avoid letting a distant skirmish delay the intercept.
+        let chase_distance: f32 = if flag_span > 7_168.0_f32.powi(2) {
+            300.0
+        } else {
+            450.0
+        };
+        let pursuit = enemy_carrier.is_some()
+            && target.is_some_and(|(opponent, _, _, distance, _)| {
+                Some(opponent) != enemy_carrier && distance > chase_distance.powi(2)
+            });
         let keep_route = carrying_flag
+            || pursuit
             || assault.is_some_and(|(fort, attacking)| attacking && fort.touch)
             || approach_fort
             || (face_tactics
@@ -6246,7 +6266,10 @@ impl Match {
         }
         if let Some(goal) = fighter.bot.goal.and_then(Step::movement_goal) {
             let mut route = steer(fighter, goal, dt);
-            if face_tactics && carrying_flag && distance_squared(position, goal) > 160.0_f32.powi(2)
+            let distant_bases = flag_span > 8_192.0_f32.powi(2);
+            if carrying_flag
+                && (face_tactics || distant_bases)
+                && distance_squared(position, goal) > 160.0_f32.powi(2)
             {
                 route.movement = route.movement.map(|axis| axis * 1.25);
             }

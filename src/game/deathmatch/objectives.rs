@@ -387,6 +387,13 @@ impl Objectives {
         }
     }
 
+    pub(super) fn enemy_flag_carrier(&self, team: usize) -> Option<usize> {
+        match self.flags.as_ref()?.get(team)?.state {
+            FlagState::Held(carrier) => Some(carrier),
+            _ => None,
+        }
+    }
+
     pub(super) fn carries_flag(&self, id: usize) -> bool {
         self.flags.as_ref().is_some_and(|flags| {
             flags

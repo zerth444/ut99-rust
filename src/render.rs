@@ -2962,6 +2962,7 @@ fn weapon_bob(weapon: &crate::game::WeaponAssets, walk: Vec3) -> Vec3 {
 fn weapon_view_zoom(weapon: Weapon, width: usize, height: usize) -> f32 {
     let vertical_focal = match weapon {
         Weapon::Flak => height as f32 * 0.52,
+        Weapon::Translocator => height as f32 * 0.62,
         Weapon::Bio | Weapon::Rocket => height as f32 * (2.0 / 3.0),
         Weapon::Hammer => height as f32 * 0.80,
         // Match the 16:9 weapon view on wider displays.
