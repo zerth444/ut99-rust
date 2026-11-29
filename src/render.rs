@@ -3273,12 +3273,11 @@ fn weapon_bob(weapon: &crate::game::WeaponAssets, walk: Vec3) -> Vec3 {
 }
 
 fn weapon_view_zoom(weapon: Weapon, width: usize, height: usize) -> f32 {
-    if weapon == Weapon::Pulse {
+    if matches!(weapon, Weapon::Flak | Weapon::Pulse) {
         // UE1's 90-degree overlay projection at 4:3, scaled to the viewport height.
         return (height as f32 * (2.0 / 3.0)) / focal_length(width, height);
     }
     let vertical_focal = match weapon {
-        Weapon::Flak => height as f32 * 0.62,
         Weapon::Translocator => height as f32 * 0.62,
         Weapon::Bio | Weapon::Rocket => height as f32 * (2.0 / 3.0),
         Weapon::Hammer => height as f32 * 0.80,
