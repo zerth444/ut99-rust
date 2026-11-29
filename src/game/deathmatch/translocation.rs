@@ -19,7 +19,7 @@ pub struct Art {
     pub pickup: Option<Arc<Wave>>,
     pub disrupted: Option<Arc<Wave>>,
     pub teleport: Option<Arc<Wave>>,
-    pub offset: Vec3,
+    pub view_offset: Vec3,
 }
 
 pub(super) struct Module {
@@ -54,8 +54,22 @@ impl Module {
             }
             return;
         }
-        self.velocity = self.velocity + map.collision.regions.at(self.point).gravity * dt;
-        let delta = self.velocity * dt;
+        let zone = map.collision.regions.at(self.point);
+        let previous_velocity = self.velocity;
+        self.velocity = self.velocity
+            * (1.0
+                - if zone.water {
+                    zone.fluid_friction * dt
+                } else {
+                    0.0
+                })
+            .max(0.0)
+            + zone.gravity * dt;
+        let speed = self.velocity.dot(self.velocity).sqrt();
+        if speed > zone.terminal && zone.terminal > 0.0 {
+            self.velocity = self.velocity * (zone.terminal / speed);
+        }
+        let delta = ((previous_velocity + self.velocity) * 0.5 + zone.flow) * dt;
         if let Some((point, normal, hull)) = map
             .collision
             .projectile_contact(self.point, delta, art.radius, art.height)
@@ -235,17 +249,18 @@ impl Match {
         } else if self.time >= fighter.translocator_ready {
             let aim = fighter.camera(map);
             let direction = aim.look_direction();
-            let offset = direction * art.offset.0
-                + aim.right() * art.offset.1
-                + Vec3(0.0, 0.0, art.offset.2);
+            // ThrowTarget calculates its start before filling the firing axes.
+            let right = aim.right();
+            let up = direction.cross(right);
+            let offset =
+                direction * art.view_offset.0 + right * art.view_offset.1 + up * art.view_offset.2;
             let point = map
                 .collision
                 .projectile_surface(aim.position, offset, art.radius, art.height)
                 .map_or(aim.position + offset, |(point, normal)| {
                     point + normal * 0.25
                 });
-            let lob = Vec3(0.0, 0.0, 0.35 * (1.0 - direction.2.abs()));
-            let velocity = super::unit(direction + lob) * art.launch_speed;
+            let velocity = launch_velocity(direction, art.launch_speed, id != 0);
             fighter.translocator = Some(Module::new(point, velocity, self.time));
             fighter.fired_at = self.time;
             fighter.last_alt = false;
@@ -357,6 +372,15 @@ impl Match {
     }
 }
 
+fn launch_velocity(direction: Vec3, speed: f32, bot: bool) -> Vec3 {
+    if bot {
+        direction * speed + Vec3(0.0, 0.0, 200.0)
+    } else {
+        let lift = 0.35 * (1.0 - direction.2.abs());
+        super::unit(direction + Vec3(0.0, 0.0, lift)) * speed
+    }
+}
+
 fn equipment(map: &Map) -> Option<&Art> {
     map.arsenal
         .get(&Weapon::Translocator)?
@@ -397,6 +421,7 @@ mod tests {
         assert!(art.fire.is_some() && art.alternate.is_some());
         let module_art = art.translocator.as_ref().unwrap();
         assert_eq!(module_art.module.frames.len(), 3);
+        assert_eq!(module_art.launch_speed, 830.0);
         assert!(module_art.teleport.is_some() && module_art.disrupted.is_some());
 
         map.collision = Collision::test_world();
@@ -463,7 +488,28 @@ mod tests {
         let module = game.fighters[0].translocator.as_ref().unwrap();
         assert!(module.landed.is_some());
         let destination = module.point;
-        assert!(destination.0 > start.0 + 100.0);
+        assert!(destination.0 > start.0 + 450.0, "landed at {destination:?}");
+        let pitch = 25.0_f32.to_radians();
+        let mut raised = Module::new(
+            start + Vec3(0.0, 0.0, 32.0),
+            launch_velocity(
+                Vec3(pitch.cos(), 0.0, pitch.sin()),
+                module_art.launch_speed,
+                false,
+            ),
+            0.0,
+        );
+        for step in 0..360 {
+            raised.advance(
+                &map,
+                module_art,
+                step as f32 / 120.0,
+                1.0 / 120.0,
+                &mut sounds,
+            );
+        }
+        assert!(raised.landed.is_some());
+        assert!(raised.point.0 > destination.0 + 100.0);
         assert!(game.translocator_modules(&map).next().is_some());
         game.fire(
             &map,

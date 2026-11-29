@@ -156,6 +156,8 @@ pub struct WeaponAssets {
     pub(crate) bob_damping: Option<f32>,
     pub view: Vec<Face>,
     pub(crate) held: Vec<Face>,
+    pub(crate) enforcer_offhand: Option<Box<Self>>,
+    pub(crate) dropped_pickup: Option<crate::props::Prop>,
     pub(crate) held_fire: [Motion; 2],
     pub(crate) held_two_handed: bool,
     pub pickup_ammo: Option<u16>,
@@ -360,6 +362,7 @@ impl Pose<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Flash {
     pub textures: Vec<Arc<crate::texture::Texture>>,
     pub scale: f32,

@@ -81,6 +81,7 @@ pub struct Map {
     pub scene_lights: Vec<crate::light::Light>,
     pub(crate) animated_lightmaps: Vec<Arc<Lightmap>>,
     pub coronas: Vec<crate::light::Corona>,
+    pub shadows: [Option<(Arc<crate::texture::Texture>, f32)>; 2],
     #[cfg(windows)]
     pub(crate) smoke: crate::frontend::smoke::Smoke,
     pub faces: Vec<Face>,
@@ -204,6 +205,7 @@ impl Map {
         let movers = crate::mover::Mover::load(package, &actors, path, &mut collision)?;
         let crate::props::Scene {
             mut props,
+            shadows,
             arsenal,
             hud,
             player,
@@ -257,7 +259,7 @@ impl Map {
             zones
         };
         let mut scene_lights = Vec::new();
-        if city_intro.is_some() || sky.is_some() {
+        {
             let refs: Vec<_> = package
                 .exports
                 .iter()
@@ -275,7 +277,7 @@ impl Map {
                     && collision.regions.zone_index(light.position()) == Some(sky.zone)
                 {
                     sky.lights.push(light);
-                } else if city_intro.is_some() {
+                } else {
                     scene_lights.push(light);
                 }
             }
@@ -470,11 +472,12 @@ impl Map {
                 .map(|path| crate::frontend::smoke::Smoke::load(package, path, &movers))
                 .transpose()?
                 .unwrap_or_default(),
-            coronas: city_intro
+            coronas: path
                 .map(|path| crate::light::read_coronas(package, path))
                 .transpose()?
                 .unwrap_or_default(),
             scene_lights,
+            shadows,
             faces,
             starts,
             start_teams,

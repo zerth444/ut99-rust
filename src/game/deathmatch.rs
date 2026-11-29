@@ -120,6 +120,8 @@ pub struct Fighter {
     rocket_lock: Option<(usize, u16, f32)>,
     rocket_locked: bool,
     enforcer_windup: Option<f32>,
+    enforcer_next_hand: usize,
+    enforcer_hands: [(f32, bool); 2],
     enforcer_recover: Option<f32>,
     hammer_charge: Option<f32>,
     pulse: Option<(bool, f32)>,
@@ -135,7 +137,7 @@ pub struct Fighter {
     pub fired_at: f32,
     pub(crate) fired_count: u32,
     fired_units: u8,
-    enforcer_accuracy: f32,
+    enforcer_accuracy: [f32; 2],
     bullet_cadence: ballistics::Cadence,
     pub fell_at: Option<f32>,
     pub(crate) hurt_at: f32,
@@ -202,6 +204,8 @@ impl Fighter {
             rocket_lock: None,
             rocket_locked: false,
             enforcer_windup: None,
+            enforcer_next_hand: 0,
+            enforcer_hands: [(f32::NEG_INFINITY, false); 2],
             enforcer_recover: None,
             hammer_charge: None,
             pulse: None,
@@ -217,7 +221,7 @@ impl Fighter {
             fired_at: f32::NEG_INFINITY,
             fired_count: 0,
             fired_units: 0,
-            enforcer_accuracy: 0.4,
+            enforcer_accuracy: [0.4; 2],
             bullet_cadence: ballistics::Cadence::default(),
             fell_at: None,
             hurt_at: f32::NEG_INFINITY,
@@ -284,7 +288,54 @@ impl Fighter {
         ))
     }
 
+    pub(crate) fn owns_dual_enforcers(&self) -> bool {
+        self.inventory.dual_enforcer
+    }
+
+    pub(crate) fn dual_enforcers(&self) -> bool {
+        self.weapon == Weapon::Enforcer && self.owns_dual_enforcers()
+    }
+
+    pub(crate) fn enforcer_hand_shot(&self, hand: usize) -> (f32, bool) {
+        self.enforcer_hands[hand]
+    }
+
+    pub(crate) fn enforcer_hand_pose<'a>(
+        &self,
+        art: &'a WeaponAssets,
+        hand: usize,
+        time: f32,
+    ) -> Pose<'a> {
+        let (fired, alternate) = self.enforcer_hands[hand];
+        self.enforcer_windup
+            .and_then(|since| art.attack_start.hold_pose(time - since))
+            .or_else(|| {
+                self.enforcer_recover
+                    .and_then(|since| art.attack_end.sample_toward(time - since, Some(&art.view)))
+            })
+            .or_else(|| {
+                let motion = art.fire_motion(Weapon::Enforcer, alternate);
+                if alternate && fired.is_finite() && self.enforcer_recover.is_none() {
+                    motion.hold_pose(time - fired)
+                } else {
+                    motion.sample(time - fired)
+                }
+            })
+            .or_else(|| {
+                art.select_motion
+                    .sample_toward(time - self.selected_at, Some(&art.view))
+            })
+            .unwrap_or(Pose {
+                current: &art.view,
+                next: &art.view,
+                fraction: 0.0,
+            })
+    }
+
     pub(crate) fn weapon_pose<'a>(&self, art: &'a WeaponAssets, time: f32) -> Pose<'a> {
+        if self.dual_enforcers() {
+            return self.enforcer_hand_pose(art, 0, time);
+        }
         self.hammer_charge
             .and_then(|since| art.hammer_pose(time - since))
             .or_else(|| {
@@ -332,6 +383,17 @@ impl Fighter {
                         time - self.fired_at,
                         self.ammo().is_some_and(|ammo| ammo > 0),
                     )
+                } else if self.weapon == Weapon::Translocator {
+                    let rest = if self.translocator.is_some() {
+                        art.loaded
+                            .frames
+                            .first()
+                            .map_or(art.view.as_slice(), Vec::as_slice)
+                    } else {
+                        &art.view
+                    };
+                    art.fire_motion(self.weapon, self.last_alt)
+                        .sample_toward(time - self.fired_at, Some(rest))
                 } else if self.weapon == Weapon::Pulse && self.pulse_ended.is_some() {
                     None
                 } else if self.weapon == Weapon::Enforcer && self.last_alt {
@@ -348,9 +410,17 @@ impl Fighter {
                     .sample_toward(time - self.selected_at, Some(&art.view))
             })
             .or_else(|| {
-                (self.weapon == Weapon::Translocator && self.translocator.is_some())
-                    .then(|| art.loaded.sample(0.0))
-                    .flatten()
+                if self.weapon != Weapon::Translocator {
+                    return None;
+                }
+                let elapsed = time - self.fired_at.max(self.selected_at);
+                if self.translocator.is_some() {
+                    art.load
+                        .sample_loop(elapsed)
+                        .or_else(|| art.loaded.sample(0.0))
+                } else {
+                    art.walking.sample_loop(elapsed)
+                }
             })
             .or_else(|| {
                 (self.weapon == Weapon::Bio && self.gait != Gait::Idle)
@@ -403,6 +473,9 @@ impl Fighter {
         self.rocket_lock = None;
         self.rocket_locked = false;
         self.enforcer_windup = None;
+        self.enforcer_next_hand = 0;
+        self.enforcer_hands = [(f32::NEG_INFINITY, false); 2];
+        self.enforcer_accuracy = [0.4; 2];
         self.enforcer_recover = None;
         self.hammer_charge = None;
         self.fired_at = f32::NEG_INFINITY;
@@ -885,7 +958,7 @@ struct Hit {
 }
 
 pub(crate) struct DroppedWeapon {
-    pub prop: usize,
+    prop: Option<usize>,
     pub position: Vec3,
     velocity: Vec3,
     weapon: Weapon,
@@ -897,17 +970,24 @@ pub(crate) struct DroppedWeapon {
 impl DroppedWeapon {
     fn from_fighter(map: &Map, fighter: &Fighter, time: f32) -> Option<Self> {
         let weapon = fighter.weapon;
-        if matches!(
-            weapon,
-            Weapon::Hammer | Weapon::Enforcer | Weapon::Translocator
-        ) || !fighter.inventory.owns(weapon)
+        if matches!(weapon, Weapon::Hammer | Weapon::Translocator)
+            || !fighter.inventory.owns(weapon)
         {
             return None;
         }
         let prop = map
             .props
             .iter()
-            .position(|prop| matches!(prop.item, Some(Item::Gun(kind)) if kind == weapon))?;
+            .position(|prop| matches!(prop.item, Some(Item::Gun(kind)) if kind == weapon));
+        if prop.is_none()
+            && map
+                .arsenal
+                .get(&weapon)
+                .and_then(|art| art.dropped_pickup.as_ref())
+                .is_none()
+        {
+            return None;
+        }
         let camera = fighter.camera(map);
         let position = fighter.walker.position;
         let zone = map.collision.regions.at(position);
@@ -923,6 +1003,12 @@ impl DroppedWeapon {
             available_at: time + 0.18,
             expires: time + 30.0,
         })
+    }
+
+    pub(crate) fn template<'a>(&self, map: &'a Map) -> Option<&'a crate::props::Prop> {
+        self.prop
+            .map(|index| &map.props[index])
+            .or_else(|| map.arsenal.get(&self.weapon)?.dropped_pickup.as_ref())
     }
 
     fn tick(&mut self, map: &Map, dt: f32) {
@@ -1028,6 +1114,13 @@ pub(crate) struct RatedRoster {
     pub favorites: Vec<Option<Weapon>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CombatAnnouncement {
+    pub text: &'static str,
+    pub large: bool,
+    expires_at: f32,
+}
+
 pub struct Match {
     pub(crate) teleports: crate::teleport::Bursts,
     cheats: Cheats,
@@ -1074,6 +1167,7 @@ pub struct Match {
     recent_spawns: Vec<Option<u64>>,
     spawn_sequence: u64,
     announcement: Option<(&'static str, f32)>,
+    combat_announcements: [Option<CombatAnnouncement>; 3],
     radio: radio::Radio,
     first_frag: bool,
     player_frags: (u8, f32),
@@ -1171,6 +1265,7 @@ impl Match {
             recent_spawns: vec![None; map.starts.len()],
             spawn_sequence: 0,
             announcement: None,
+            combat_announcements: [None; 3],
             radio: radio::Radio::default(),
             first_frag: false,
             player_frags: (0, f32::NEG_INFINITY),
@@ -1296,7 +1391,9 @@ impl Match {
                 .get(&Weapon::Translocator)
                 .is_some_and(|assets| assets.translocator.is_some())
         {
-            fighter.inventory.pickup(&map.arsenal, Weapon::Translocator);
+            fighter
+                .inventory
+                .grant_weapon(&map.arsenal, Weapon::Translocator);
         }
         fighter
     }
@@ -1723,6 +1820,7 @@ impl Match {
         self.restore_map(map);
         self.objectives = objectives::Objectives::new(map, self.rules.mode, self.rules.seconds);
         self.announcement = None;
+        self.combat_announcements = [None; 3];
         self.radio = radio::Radio::default();
         self.first_frag = false;
         self.player_frags = (0, f32::NEG_INFINITY);
@@ -1994,8 +2092,34 @@ impl Match {
         self.radio.recent_frags(self.time)
     }
 
+    pub(crate) fn combat_announcements(
+        &self,
+    ) -> impl Iterator<Item = (CombatAnnouncement, f32)> + '_ {
+        self.combat_announcements
+            .iter()
+            .flatten()
+            .filter_map(|&message| {
+                let remaining = message.expires_at - self.time;
+                (remaining > 0.0).then_some((message, remaining))
+            })
+    }
+
     fn announce(&mut self, map: &Map, index: usize, text: &'static str, sounds: &mut SoundEvents) {
-        self.announcement = Some((text, self.time + 2.0));
+        let lane = match index {
+            0 | 8..=12 => Some(2),
+            5 => Some(1),
+            1 | 2 | 6 | 7 => Some(0),
+            _ => None,
+        };
+        if let Some(lane) = lane {
+            self.combat_announcements[lane] = Some(CombatAnnouncement {
+                text,
+                large: matches!(index, 2 | 6 | 7),
+                expires_at: self.time + 2.0,
+            });
+        } else {
+            self.announcement = Some((text, self.time + 2.0));
+        }
         if let Some(wave) = &map.match_announcer[index] {
             sounds.announce(wave.clone());
         }
@@ -2323,7 +2447,9 @@ impl Match {
             }
             Action::Loaded => {
                 for weapon in cheats::LOADED {
-                    player.inventory.pickup(&map.arsenal, weapon);
+                    if !player.inventory.owns(weapon) {
+                        player.inventory.grant_weapon(&map.arsenal, weapon);
+                    }
                 }
                 for weapon in Weapon::ALL {
                     if weapon.uses_ammo() && player.inventory.owns(weapon) {
@@ -3152,7 +3278,9 @@ impl Match {
             if self.time < drop.available_at {
                 return true;
             }
-            let prop = &map.props[drop.prop];
+            let Some(prop) = drop.template(map) else {
+                return false;
+            };
             pickup_order(
                 &mut nearby,
                 &self.fighters,
@@ -3438,6 +3566,8 @@ impl Match {
             return;
         }
         let mut forced_alt = false;
+        let dual = fighter.dual_enforcers();
+        let offhand_pending = dual && fighter.enforcer_next_hand == 1;
         if weapon == Weapon::Enforcer {
             let art = map.arsenal.get(&weapon);
             if fighter.enforcer_windup.is_some() {
@@ -3450,13 +3580,17 @@ impl Match {
                 let repeating = fighter.last_alt
                     && fighter.enforcer_recover.is_none()
                     && fighter.fired_at.is_finite();
-                if repeating && (!held_alt || fighter.inventory.ammo(weapon) == 0) {
+                if repeating
+                    && (!held_alt || fighter.inventory.ammo(weapon) == 0)
+                    && !offhand_pending
+                {
                     fighter.enforcer_recover = Some(self.time);
-                    fighter.enforcer_accuracy = 0.4;
+                    fighter.enforcer_accuracy = [0.4; 2];
                     fighter.ready_at = self.time + art.map_or(0.0, |art| art.attack_end.duration());
                     return;
                 }
-                if held_alt && !repeating && fighter.inventory.ammo(weapon) > 0 {
+                if held_alt && !repeating && !offhand_pending && fighter.inventory.ammo(weapon) > 0
+                {
                     let duration = art.map_or(0.0, |art| art.attack_start.duration());
                     fighter.enforcer_recover = None;
                     if duration > 0.0 {
@@ -3551,10 +3685,14 @@ impl Match {
             fighter.charge_locked = held.then_some(alt);
             (alt, shot, units, Some(charge.profile.shape))
         } else {
-            if self.time < fighter.ready_at || !(holding || forced_alt) {
+            if self.time < fighter.ready_at || !(holding || forced_alt || offhand_pending) {
                 return;
             }
-            let mut alt = held_alt || forced_alt;
+            let mut alt = if offhand_pending {
+                fighter.last_alt
+            } else {
+                held_alt || forced_alt
+            };
             let mut shot = arsenal::shot(weapon, alt);
             if matches!(shot.path, Path::Zoom) {
                 return;
@@ -3601,6 +3739,12 @@ impl Match {
             fighter.equip(&map.arsenal, fallback, self.time, sounds, id == 0);
             return;
         }
+        let hand = if dual { fighter.enforcer_next_hand } else { 0 };
+        if weapon == Weapon::Enforcer {
+            fighter.enforcer_hands[hand] = (self.time, alt);
+            fighter.enforcer_next_hand =
+                usize::from(dual && hand == 0 && fighter.inventory.ammo(weapon) > 0);
+        }
         fighter.fired_at = self.time;
         if fighter.protected_until.is_finite() {
             fighter.protected_until = fighter.protected_until.min(self.time);
@@ -3611,7 +3755,7 @@ impl Match {
         if weapon == Weapon::Enforcer {
             fighter.enforcer_recover = None;
             if !alt {
-                fighter.enforcer_accuracy = 0.4;
+                fighter.enforcer_accuracy = [0.4; 2];
             }
         }
         let pulse_alt = weapon == Weapon::Pulse && alt;
@@ -3623,13 +3767,16 @@ impl Match {
         fighter.minigun_stopped_at = None;
         let mut seed = self.time.to_bits().rotate_left(5) ^ (id as u32).wrapping_mul(0x9e37_79b9);
         let mut jitter = || ballistics::jitter(&mut seed);
-        let bullet = ballistics::BulletProfile::for_weapon(
+        let mut bullet = ballistics::BulletProfile::for_weapon(
             map,
             weapon,
             alt,
-            &mut fighter.enforcer_accuracy,
+            &mut fighter.enforcer_accuracy[hand],
             &mut jitter,
         );
+        if dual && let Some(bullet) = &mut bullet {
+            bullet.dual_enforcer(hand);
+        }
         let pause = if id == 0 {
             0.0
         } else {
@@ -3651,16 +3798,32 @@ impl Match {
                 })
             })
             .unwrap_or(shot.interval);
-        fighter.ready_at = self.time + interval + pause;
+        // The master schedules the other Enforcer 0.20 seconds into its fire state.
+        let delay = if dual && fighter.enforcer_next_hand == 1 {
+            0.20
+        } else if dual && hand == 1 {
+            (interval - 0.20).max(1.0 / 120.0) + pause
+        } else {
+            interval + pause
+        };
+        fighter.ready_at = self.time + delay;
         let aim = fighter.camera(map);
         let case_origin = bullet
             .is_some()
             .then(|| map.arsenal.get(&weapon))
             .flatten()
             .and_then(|art| {
-                fighter
-                    .weapon_pose(art, self.time)
-                    .edge_center(art.case_triangle?)
+                let art = if hand == 1 {
+                    art.enforcer_offhand.as_deref()?
+                } else {
+                    art
+                };
+                let pose = if dual {
+                    fighter.enforcer_hand_pose(art, hand, self.time)
+                } else {
+                    fighter.weapon_pose(art, self.time)
+                };
+                pose.edge_center(art.case_triangle?)
             })
             .filter(|point| point.0 > 0.0);
         let start = aim.position;
@@ -5128,11 +5291,11 @@ impl Match {
                 stats.kills = stats.kills.saturating_add(1);
                 self.fighters[owner].spree = self.fighters[owner].spree.saturating_add(1);
                 let spree = match self.fighters[owner].spree {
-                    5 => Some((8, "KILLING SPREE")),
-                    10 => Some((9, "RAMPAGE")),
-                    15 => Some((10, "DOMINATING")),
-                    20 => Some((11, "UNSTOPPABLE")),
-                    25 => Some((12, "GODLIKE")),
+                    5 => Some((8, "Killing Spree!")),
+                    10 => Some((9, "Rampage!")),
+                    15 => Some((10, "Dominating!")),
+                    20 => Some((11, "Unstoppable!")),
+                    25 => Some((12, "Godlike!")),
                     _ => None,
                 };
                 if let Some((sample, text)) = spree {
@@ -5149,14 +5312,14 @@ impl Match {
             }
             if !self.first_frag {
                 self.first_frag = true;
-                self.announce(map, 0, "FIRST BLOOD", sounds);
+                self.announce(map, 0, "First Blood!", sounds);
             }
             if enemy && owner != 0 {
                 self.say(map, owner, radio::Call::Taunt);
             }
             if owner == 0 && enemy {
                 if hit.kind == HitKind::Headshot {
-                    self.announce(map, 5, "HEADSHOT", sounds);
+                    self.announce(map, 5, "Head Shot!", sounds);
                 }
                 let (count, last) = self.player_frags;
                 let count = if self.time - last <= 2.5 {
@@ -5166,10 +5329,10 @@ impl Match {
                 };
                 self.player_frags = (count, self.time);
                 match count {
-                    2 => self.announce(map, 1, "DOUBLE KILL", sounds),
-                    3 => self.announce(map, 2, "MULTI KILL", sounds),
-                    4 => self.announce(map, 6, "ULTRA KILL", sounds),
-                    5.. => self.announce(map, 7, "MONSTER KILL", sounds),
+                    2 => self.announce(map, 1, "Double Kill!", sounds),
+                    3 => self.announce(map, 2, "Multi Kill!", sounds),
+                    4 => self.announce(map, 6, "Ultra Kill!", sounds),
+                    5.. => self.announce(map, 7, "MONSTER KILL!", sounds),
                     _ => {}
                 }
             }
@@ -6861,7 +7024,7 @@ mod tests {
         player.walker = Walker::spawn(&map.collision, Vec3(2540.0, 161.0, -1380.0));
         player.yaw = 0.08;
         player.pitch = 0.0;
-        player.inventory.pickup(&map.arsenal, Weapon::Shock);
+        player.inventory.grant_weapon(&map.arsenal, Weapon::Shock);
         player.weapon = Weapon::Shock;
         let mut sounds = SoundEvents::default();
         game.fire(
@@ -6939,7 +7102,9 @@ mod tests {
             },
         );
         let player = &mut game.fighters[0];
-        player.inventory.pickup(&map.arsenal, Weapon::Redeemer);
+        player
+            .inventory
+            .grant_weapon(&map.arsenal, Weapon::Redeemer);
         player
             .inventory
             .grant_ammo(&map.arsenal, Weapon::Redeemer, 1);
@@ -8082,8 +8247,8 @@ mod tests {
     fn rated_favorite_weapon_bonus_only_applies_to_usable_weapons() {
         let map = arena();
         let mut inventory = Inventory::new(&map);
-        inventory.pickup(&map.arsenal, Weapon::Pulse);
-        inventory.pickup(&map.arsenal, Weapon::Shock);
+        inventory.grant_weapon(&map.arsenal, Weapon::Pulse);
+        inventory.grant_weapon(&map.arsenal, Weapon::Shock);
         assert_eq!(inventory.preferred(550.0), Weapon::Pulse);
         assert_eq!(
             inventory.preferred_with_favorite(550.0, Some(Weapon::Shock)),
@@ -9082,7 +9247,7 @@ mod tests {
         for cause in ["expiry", "death", "interception", "wall"] {
             game.restart(&mut map);
             let owner = &mut game.fighters[0];
-            owner.inventory.pickup(&map.arsenal, Weapon::Redeemer);
+            owner.inventory.grant_weapon(&map.arsenal, Weapon::Redeemer);
             owner.weapon = Weapon::Redeemer;
             game.step(&mut map, launch, dt);
             assert!(game.guidance_left().is_some());
@@ -9114,7 +9279,7 @@ mod tests {
                 }
                 "interception" => {
                     let bot = &mut game.fighters[1];
-                    bot.inventory.pickup(&map.arsenal, Weapon::Shock);
+                    bot.inventory.grant_weapon(&map.arsenal, Weapon::Shock);
                     bot.weapon = Weapon::Shock;
                     bot.yaw = std::f32::consts::PI;
                     let eye = bot.camera(&map).position;
@@ -9311,7 +9476,7 @@ mod tests {
             let fighter = &mut game.fighters[id];
             fighter.walker = Walker::spawn(&map.collision, Vec3(x, 0.0, 39.2));
             fighter.yaw = 0.0;
-            fighter.inventory.pickup(&map.arsenal, Weapon::Shock);
+            fighter.inventory.grant_weapon(&map.arsenal, Weapon::Shock);
             fighter.weapon = Weapon::Shock;
         }
         let ammo = game.fighters[0].ammo().unwrap();
@@ -9366,7 +9531,7 @@ mod tests {
             .add_box(Vec3(120.0, -140.0, 0.0), Vec3(138.0, 140.0, 200.0));
         game.time = 2.0;
         let fighter = &mut game.fighters[0];
-        fighter.inventory.pickup(&map.arsenal, Weapon::Flak);
+        fighter.inventory.grant_weapon(&map.arsenal, Weapon::Flak);
         fighter.weapon = Weapon::Flak;
         let ammo = fighter.ammo().unwrap();
         let mut hits = Vec::new();
@@ -9431,7 +9596,7 @@ mod tests {
         let mut sounds = SoundEvents::default();
         let mut hits = Vec::new();
         let fighter = &mut game.fighters[0];
-        fighter.inventory.pickup(&map.arsenal, Weapon::Pulse);
+        fighter.inventory.grant_weapon(&map.arsenal, Weapon::Pulse);
         fighter.weapon = Weapon::Pulse;
         game.time = 1.0;
         let before = fighter.ammo().unwrap();
@@ -9496,7 +9661,9 @@ mod tests {
         for (id, alternate) in [(0, false), (1, true)] {
             game.restart(&mut map);
             let fighter = &mut game.fighters[id];
-            fighter.inventory.pickup(&map.arsenal, Weapon::Minigun);
+            fighter
+                .inventory
+                .grant_weapon(&map.arsenal, Weapon::Minigun);
             fighter.weapon = Weapon::Minigun;
             game.time = 2.0;
             game.fire(
@@ -9545,7 +9712,7 @@ mod tests {
             ..Command::default()
         };
         let fighter = &mut game.fighters[0];
-        fighter.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        fighter.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         fighter
             .inventory
             .grant_ammo(&map.arsenal, Weapon::Rocket, 20);
@@ -9629,7 +9796,7 @@ mod tests {
         let (mut map, mut game) = flight_fixture();
         game.time = 2.0;
         let player = &mut game.fighters[0];
-        player.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        player.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         player.weapon = Weapon::Rocket;
         let mut hits = Vec::new();
         let mut sounds = SoundEvents::default();
@@ -9682,7 +9849,7 @@ mod tests {
         let (mut map, mut game) = flight_fixture();
         game.time = 2.0;
         let fighter = &mut game.fighters[0];
-        fighter.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        fighter.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         fighter.weapon = Weapon::Rocket;
         let mut hits = Vec::new();
         let mut sounds = SoundEvents::default();
@@ -9843,12 +10010,14 @@ mod tests {
         );
         game.time = 2.0;
         let bot = &mut game.fighters[1];
-        bot.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        bot.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         bot.weapon = Weapon::Rocket;
         let before = bot.inventory.ammo(Weapon::Rocket);
         let ammo = before.min(3);
         assert!(bot.inventory.spend(Weapon::Rocket, before - ammo));
-        assert!(DroppedWeapon::from_fighter(&map, &game.fighters[0], game.time).is_none());
+        let enforcer = DroppedWeapon::from_fighter(&map, &game.fighters[0], game.time).unwrap();
+        assert_eq!(enforcer.weapon, Weapon::Enforcer);
+        assert!(!enforcer.template(&map).unwrap().faces.is_empty());
         game.fighters[0].weapon = Weapon::Hammer;
         assert!(DroppedWeapon::from_fighter(&map, &game.fighters[0], game.time).is_none());
         let kill = || Hit {
@@ -9876,6 +10045,97 @@ mod tests {
         map.props[0].visible = false;
         game.restore_map(&mut map);
         assert!(map.props[0].visible);
+    }
+
+    #[test]
+    #[ignore = "requires the local GOTY weapon, font and shadow packages"]
+    fn bot_enforcer_pickup_arms_both_hands_and_uses_one_ammo_pool() {
+        let (mut map, mut game) = flight_fixture();
+        assert!(map.props.is_empty());
+        assert!(map.shadows.iter().all(Option::is_some));
+        assert!(!map.scene_lights.is_empty());
+        assert!(map.hud.announcement_font(1920, false).is_some());
+        let art = &map.arsenal[&Weapon::Enforcer];
+        let left = art.enforcer_offhand.as_deref().unwrap();
+        for (asset, side) in [(art, 1.0), (left, -1.0)] {
+            let pose = asset.primary_motion.sample(0.0).unwrap();
+            assert!(asset.muzzle_position(pose).unwrap().1 * side > 0.0);
+            assert!(!asset.alternate_motion.frames.is_empty());
+        }
+
+        let mut hits = Vec::new();
+        let mut sounds = SoundEvents::default();
+        game.time = 2.0;
+        game.fighters[0].weapon = Weapon::Enforcer;
+        game.fighters[1].weapon = Weapon::Enforcer;
+        let initial = game.fighters[0].inventory.ammo(Weapon::Enforcer);
+        game.apply_hit(
+            &map,
+            Hit {
+                point: None,
+                owner: Some(0),
+                victim: 1,
+                kind: HitKind::Shot,
+                damage: 200,
+                bypass_armor: true,
+                impulse: Vec3::default(),
+            },
+            &mut sounds,
+        );
+        assert_eq!(game.drops.len(), 1);
+        game.time += 0.2;
+        game.fighters[0].walker.position = game.drops[0].position;
+        game.update_drops(&map, 0.0, &mut sounds);
+        assert!(game.drops.is_empty());
+        let before = game.fighters[0].inventory.ammo(Weapon::Enforcer);
+        assert!(before > initial && game.fighters[0].dual_enforcers());
+
+        game.fire(
+            &map,
+            0,
+            Command {
+                primary: true,
+                ..Command::default()
+            },
+            &mut hits,
+            &mut sounds,
+        );
+        let first_shot = game.time;
+        game.time += 0.19;
+        game.fire(&map, 0, Command::default(), &mut hits, &mut sounds);
+        assert_eq!(game.fighters[0].ammo(), Some(before - 1));
+        game.time += 0.02;
+        game.fire(&map, 0, Command::default(), &mut hits, &mut sounds);
+        let fighter = &game.fighters[0];
+        assert_eq!(fighter.ammo(), Some(before - 2));
+        assert_eq!(fighter.inventory.ammo(Weapon::Minigun), before - 2);
+        assert_eq!(fighter.enforcer_hand_shot(0), (first_shot, false));
+        assert_eq!(fighter.enforcer_hand_shot(1), (game.time, false));
+
+        let alternate = Command {
+            alternate: true,
+            ..Command::default()
+        };
+        game.time = 4.0;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        let fighter = &game.fighters[0];
+        assert!(fighter.enforcer_hand_shot(0).1 && fighter.enforcer_hand_shot(1).1);
+        assert_eq!(fighter.ammo(), Some(before - 4));
+
+        game.announce(&map, 5, "Head Shot!", &mut sounds);
+        game.announce(&map, 1, "Double Kill!", &mut sounds);
+        assert_eq!(game.combat_announcements().count(), 2);
+        assert!(game.announcement().is_none());
+        game.time += 2.1;
+        assert_eq!(game.combat_announcements().count(), 0);
+        game.announce(&map, 1, "Double Kill!", &mut sounds);
+        game.reset_round(&mut map);
+        assert_eq!(game.combat_announcements().count(), 0);
+        assert!(!game.fighters[0].owns_dual_enforcers());
     }
 
     #[test]
@@ -9956,7 +10216,7 @@ mod tests {
         let charge = bio.load_sound.as_ref().unwrap();
         let release = bio.fire.as_ref().unwrap();
         let player = &mut game.fighters[0];
-        player.inventory.pickup(&map.arsenal, Weapon::Bio);
+        player.inventory.grant_weapon(&map.arsenal, Weapon::Bio);
         player.weapon = Weapon::Bio;
         let ammo = player.inventory.ammo(Weapon::Bio);
         assert!(player.inventory.spend(Weapon::Bio, ammo - 2));
@@ -10007,7 +10267,9 @@ mod tests {
         map.collision
             .add_box(Vec3(115.0, -100.0, 0.0), Vec3(135.0, 100.0, 180.0));
         game.time = 2.0;
-        game.fighters[0].inventory.pickup(&map.arsenal, Weapon::Bio);
+        game.fighters[0]
+            .inventory
+            .grant_weapon(&map.arsenal, Weapon::Bio);
         game.fighters[0].weapon = Weapon::Bio;
         let mut sounds = SoundEvents::default();
         let mut hits = Vec::new();
@@ -10079,7 +10341,7 @@ mod tests {
             ..Command::default()
         };
         for fighter in &mut game.fighters[..2] {
-            fighter.inventory.pickup(&map.arsenal, Weapon::Bio);
+            fighter.inventory.grant_weapon(&map.arsenal, Weapon::Bio);
             fighter.weapon = Weapon::Bio;
         }
         let starting_ammo = game.fighters[0].ammo();
@@ -10162,7 +10424,7 @@ mod tests {
         );
         game.fighters[0].protected_until = 0.0;
         let bot = &mut game.fighters[1];
-        bot.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        bot.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         bot.weapon = Weapon::Rocket;
         let ammo_before = bot.ammo().unwrap();
         let mut charging = false;
@@ -10634,7 +10896,7 @@ mod tests {
             for alternate in [false, true] {
                 game.time += 10.0;
                 let fighter = &mut game.fighters[1];
-                fighter.inventory.pickup(&map.arsenal, weapon);
+                fighter.inventory.grant_weapon(&map.arsenal, weapon);
                 fighter.inventory.grant_ammo(&map.arsenal, weapon, u16::MAX);
                 fighter.equip(&map.arsenal, weapon, game.time, &mut sounds, false);
                 game.time = game.time.max(fighter.ready_at);
@@ -10724,7 +10986,7 @@ mod tests {
             ..Command::default()
         };
         let shooter = &mut game.fighters[0];
-        shooter.inventory.pickup(&map.arsenal, Weapon::Rocket);
+        shooter.inventory.grant_weapon(&map.arsenal, Weapon::Rocket);
         shooter.weapon = Weapon::Rocket;
         game.fighters[1].walker.position = Vec3(520.0, 0.0, 39.2);
         game.time = 2.0;
@@ -10756,7 +11018,7 @@ mod tests {
         assert!(game.fighters[0].enforcer_recover.is_some());
 
         let player = &mut game.fighters[0];
-        player.inventory.pickup(&map.arsenal, Weapon::Sniper);
+        player.inventory.grant_weapon(&map.arsenal, Weapon::Sniper);
         player.weapon = Weapon::Sniper;
         game.fire_step(&map, 0, alternate, 0.1, &mut hits, &mut sounds);
         let first = game.fighters[0].field_of_view(90.0);

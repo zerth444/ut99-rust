@@ -111,6 +111,13 @@ impl BulletProfile {
         })
     }
 
+    pub fn dual_enforcer(&mut self, hand: usize) {
+        self.accuracy = (3.0 * self.accuracy).clamp(0.75, 3.0);
+        if hand == 1 {
+            self.offset[1] *= -1.0;
+        }
+    }
+
     pub fn ray(&self, camera: &Camera, mut jitter: impl FnMut() -> f32) -> (Vec3, Vec3) {
         let forward = camera.look_direction();
         let right = camera.right();

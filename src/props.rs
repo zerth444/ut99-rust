@@ -77,6 +77,8 @@ struct Appearance {
     draw_type: u8,
     mesh: Option<Object>,
     player_mesh: Option<Object>,
+    pickup_mesh: Option<Object>,
+    pickup_scale: Option<f32>,
     held_mesh: Option<Object>,
     held_scale: Option<f32>,
     mass: Option<f32>,
@@ -123,6 +125,8 @@ struct VisualProperties {
     draw_type: Option<u8>,
     mesh: Option<i32>,
     player_mesh: Option<i32>,
+    pickup_mesh: Option<i32>,
+    pickup_scale: Option<f32>,
     held_mesh: Option<i32>,
     held_scale: Option<f32>,
     mass: Option<f32>,
@@ -173,6 +177,8 @@ impl VisualProperties {
             draw_type: None,
             mesh: None,
             player_mesh: None,
+            pickup_mesh: None,
+            pickup_scale: None,
             held_mesh: None,
             held_scale: None,
             mass: None,
@@ -222,6 +228,8 @@ impl VisualProperties {
                 "DrawType" => props_out.draw_type = Some(value.byte()?),
                 "Mesh" => props_out.mesh = Some(value.compact()?),
                 "PlayerViewMesh" => props_out.player_mesh = Some(value.compact()?),
+                "PickupViewMesh" => props_out.pickup_mesh = Some(value.compact()?),
+                "PickupViewScale" => props_out.pickup_scale = Some(value.f32()?),
                 "ThirdPersonMesh" => props_out.held_mesh = Some(value.compact()?),
                 "ThirdPersonScale" => props_out.held_scale = Some(value.f32()?),
                 "Mass" => props_out.mass = Some(value.f32()?),
@@ -294,6 +302,7 @@ impl VisualProperties {
             (&mut parent.fire_sound, self.fire_sound),
             (&mut parent.alt_sound, self.alt_sound),
             (&mut parent.pickup_sound, self.pickup_sound),
+            (&mut parent.pickup_mesh, self.pickup_mesh),
             (&mut parent.select_sound, self.select_sound),
             (&mut parent.flash_texture, self.flash_texture),
             (&mut parent.ammo_class, self.ammo_class),
@@ -331,6 +340,7 @@ impl VisualProperties {
         parent.fire_offset = self.fire_offset.or(parent.fire_offset);
         parent.player_offset = self.player_offset.or(parent.player_offset);
         parent.player_scale = self.player_scale.or(parent.player_scale);
+        parent.pickup_scale = self.pickup_scale.or(parent.pickup_scale);
         parent.held_scale = self.held_scale.or(parent.held_scale);
         parent.mass = self.mass.or(parent.mass);
         parent.bob_damping = self.bob_damping.or(parent.bob_damping);
@@ -468,6 +478,7 @@ pub struct Scene {
     pub props: Vec<Prop>,
     pub arsenal: HashMap<Weapon, WeaponAssets>,
     pub hud: crate::hud_art::Art,
+    pub shadows: [Option<(Arc<Texture>, f32)>; 2],
     pub player: crate::movement::Profile,
     pub player_audio: crate::movement::PlayerAudio,
     pub match_announcer: [Option<Arc<Wave>>; 13],
@@ -1099,6 +1110,39 @@ pub fn load(
             alternate: cached_wave(&assets, &mut waves, visual.alt_sound),
             ..Default::default()
         };
+        if weapon == Weapon::Enforcer
+            && let Some(object) = visual.pickup_mesh.or(visual.mesh)
+        {
+            let (package, export) = assets.object(object);
+            if let Ok(mesh) = Mesh::read(package, export) {
+                let frame = mesh.sequence(&["Still", "Idle"]).map_or(0, |seq| seq.start);
+                let vertices = effect_vertices(
+                    &mesh,
+                    mesh.frame(frame).unwrap_or_default(),
+                    visual.pickup_scale.unwrap_or(visual.scale),
+                );
+                let faces =
+                    mesh_faces(&mut assets, &mut textures, object, visual, &mesh, &vertices);
+                weapon_assets.dropped_pickup = Some(Prop {
+                    tag: None,
+                    faces,
+                    position: Vec3::default(),
+                    radius: visual.collision_radius.unwrap_or(24.0),
+                    pickup_radius: visual.collision_radius.unwrap_or(24.0),
+                    pickup_height: visual.collision_height.unwrap_or(12.0),
+                    item: Some(Item::Gun(weapon)),
+                    visible: true,
+                    pickup_sound: cached_wave(&assets, &mut waves, visual.pickup_sound),
+                    respawn_time: None,
+                    cinematic: None,
+                    sky_zone: None,
+                    rotation: Vec3::default(),
+                    rotation_rate: Vec3::default(),
+                    ambient_glow: 0.0,
+                    scale_glow: 1.0,
+                });
+            }
+        }
         if let Some(object) = visual.held_mesh {
             let (package, export) = assets.object(object);
             if let Ok(mesh) = Mesh::read(package, export) {
@@ -1266,7 +1310,27 @@ pub fn load(
                 .or(visual.player_mesh),
             _ => visual.player_mesh,
         };
-        if let Some(object) = first_person_mesh {
+        let offhand_mesh = (weapon == Weapon::Enforcer)
+            .then(|| {
+                find_export(&assets, "botpack", "AutoML", "LodMesh")
+                    .or_else(|| find_export(&assets, "botpack", "AutoML", "Mesh"))
+            })
+            .flatten();
+        let mut offhand_assets = WeaponAssets {
+            bob_damping: weapon_assets.bob_damping,
+            flash: weapon_assets.flash.clone(),
+            ..Default::default()
+        };
+        for (object, offhand) in first_person_mesh
+            .into_iter()
+            .map(|object| (object, false))
+            .chain(offhand_mesh.map(|object| (object, true)))
+        {
+            let weapon_assets = if offhand {
+                &mut offhand_assets
+            } else {
+                &mut weapon_assets
+            };
             let mesh = meshes.entry(object).or_insert_with(|| {
                 let (package, export) = assets.object(object);
                 Mesh::read(package, export).ok()
@@ -1321,7 +1385,7 @@ pub fn load(
                 if let Some(Vec3(x, y, z)) = visual.player_offset {
                     let offset = Vec3(
                         x,
-                        if matches!(weapon, Weapon::Redeemer | Weapon::Translocator) {
+                        if offhand || matches!(weapon, Weapon::Redeemer | Weapon::Translocator) {
                             y
                         } else {
                             -y
@@ -1440,10 +1504,15 @@ pub fn load(
                         weapon_assets.alternate_motion = motion(&["Thrown"], 1.2);
                         weapon_assets.select_motion = motion(&["Select"], 1.1);
                         weapon_assets.loaded = motion(&["ThrownFrame"], 1.0);
+                        weapon_assets.load = motion(&["Idle"], 0.4);
+                        weapon_assets.walking = motion(&["Idle2"], 0.2);
                     }
                     weapon_assets.view = pose(rest);
                 }
             }
+        }
+        if !offhand_assets.view.is_empty() {
+            weapon_assets.enforcer_offhand = Some(Box::new(offhand_assets));
         }
         arsenal.insert(weapon, weapon_assets);
     }
@@ -1459,6 +1528,11 @@ pub fn load(
         doll: hud_texture("Man"),
         belt: hud_texture("ManBelt"),
         amp: hud_texture("I_UDamage"),
+        #[cfg(windows)]
+        announcement_fonts: [12, 16, 18, 20, 22, 24, 30, 36].map(|size| {
+            let package = &assets.packages[*assets.names.get("ladderfonts")?];
+            crate::frontend::font::MenuFont::load(package, &format!("UTLadder{size}")).ok()
+        }),
         #[cfg(windows)]
         radio_fonts: [
             ("engine", "SmallFont"),
@@ -1658,7 +1732,16 @@ pub fn load(
         cached_texture(&assets, &mut textures, object)
     });
     let blood = blood_art(&mut assets, &mut class_cache, &mut textures);
+    let shadows = ["PlayerShadow", "TargetShadow"].map(|name| {
+        let class = find_export(&assets, "botpack", name, "Class")?;
+        let shadow = appearance(&mut assets, &mut class_cache, Some(class));
+        Some((
+            cached_texture(&assets, &mut textures, shadow.texture?)?,
+            shadow.scale,
+        ))
+    });
     Ok(Scene {
+        shadows,
         props,
         arsenal,
         hud,
@@ -2068,7 +2151,7 @@ fn read_translocator(
         pickup: sound("AmmoPick"),
         disrupted: sound("TDisrupt"),
         teleport: sound("Resp2A"),
-        offset: weapon.fire_offset.unwrap_or_default(),
+        view_offset: weapon.player_offset.unwrap_or_default(),
     })
 }
 

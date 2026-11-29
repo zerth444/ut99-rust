@@ -289,6 +289,16 @@ impl Hud {
                 [0.96, 0.83, 0.45],
             );
         }
+        let mut y = frame.height as f32 * 0.83;
+        for (announcement, remaining) in game.combat_announcements() {
+            let fade = (remaining * 2.5).clamp(0.0, 1.0);
+            let tint = [fade, 0.0, 0.0];
+            if let Some(font) = map.hud.announcement_font(frame.width, announcement.large) {
+                y -= font.line_height() as f32 + 3.0;
+                let x = (frame.width as f32 - font.width(announcement.text) as f32) * 0.5;
+                font.draw_glyphs(frame, x, y, 1.0, announcement.text, Some(tint));
+            }
+        }
         if game.lives_left(0) == Some(0) {
             self.centered(frame, frame.height as i32 / 2, scale, "Eliminated", white);
         } else if let Some(seconds) = game.respawn_left() {
@@ -309,6 +319,9 @@ impl Hud {
             );
         } else if let Some(item) = game.pickup_notice() {
             let name = match item {
+                Item::Gun(Weapon::Enforcer) if player.owns_dual_enforcers() => {
+                    "Double Enforcer".to_owned()
+                }
                 Item::Gun(weapon) => weapon.label().to_owned(),
                 Item::Ammo(weapon, _) => format!("{} ammo", weapon.label()),
                 Item::Health(..) => "Health".to_owned(),

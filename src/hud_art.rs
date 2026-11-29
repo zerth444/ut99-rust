@@ -72,10 +72,28 @@ pub struct Art {
     pub belt: Option<Arc<Texture>>,
     pub amp: Option<Arc<Texture>>,
     #[cfg(windows)]
+    pub announcement_fonts: [Option<crate::frontend::font::MenuFont>; 8],
+    #[cfg(windows)]
     pub radio_fonts: [Option<crate::frontend::font::MenuFont>; 4],
 }
 
 impl Art {
+    #[cfg(windows)]
+    pub(crate) fn announcement_font(
+        &self,
+        width: usize,
+        large: bool,
+    ) -> Option<&crate::frontend::font::MenuFont> {
+        const SIZES: [usize; 8] = [12, 16, 18, 20, 22, 24, 30, 36];
+        let ideal = if large { width / 40 } else { (width + 32) / 50 };
+        self.announcement_fonts
+            .iter()
+            .zip(SIZES)
+            .filter_map(|(font, size)| Some((font.as_ref()?, size.abs_diff(ideal))))
+            .min_by_key(|&(_, difference)| difference)
+            .map(|(font, _)| font)
+    }
+
     #[cfg(windows)]
     pub(crate) fn radio_font(&self, width: usize) -> Option<&crate::frontend::font::MenuFont> {
         let slot = match width {

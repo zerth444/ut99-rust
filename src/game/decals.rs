@@ -97,6 +97,23 @@ impl Marks {
             if distance.abs() > 0.1 {
                 continue;
             }
+            if [right, up]
+                .into_iter()
+                .zip([width, height])
+                .any(|(axis, extent)| {
+                    let radius = extent * scale * 0.5;
+                    surface
+                        .vertices
+                        .iter()
+                        .all(|vertex| (*vertex - point).dot(axis) > radius)
+                        || surface
+                            .vertices
+                            .iter()
+                            .all(|vertex| (*vertex - point).dot(axis) < -radius)
+                })
+            {
+                continue;
+            }
             let center = surface
                 .vertices
                 .iter()

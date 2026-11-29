@@ -104,6 +104,7 @@ impl Vertex {
 #[derive(Clone, Copy)]
 enum ModelLighting<'a> {
     Weapon(&'a WeaponLighting<'a>),
+    Actor(&'a ActorLighting<'a>),
     Sky(&'a SkyMeshLighting<'a>),
 }
 
@@ -133,6 +134,32 @@ impl SkyMeshLighting<'_> {
             ambient,
         )
         .map(|channel| (channel * self.prop.scale_glow).clamp(0.0, 1.8))
+    }
+}
+
+struct ActorLighting<'a> {
+    world_view: View,
+    lights: Vec<&'a crate::light::Light>,
+    ambient: [f32; 3],
+}
+
+impl ActorLighting<'_> {
+    fn sample(&self, model: &View, point: Vec3, normal: Vec3, time: f32) -> [f32; 3] {
+        let world = |v: Vec3| {
+            self.world_view.right * v.0 + self.world_view.up * v.1 + self.world_view.forward * v.2
+        };
+        let normal = crate::mover::unit(world(Vec3(
+            normal.dot(model.right),
+            normal.dot(model.up),
+            normal.dot(model.forward),
+        )));
+        crate::light::actor_lighting_with_ambient(
+            self.lights.iter().copied(),
+            self.world_view.eye + world(model.point(point)),
+            normal,
+            time,
+            self.ambient,
+        )
     }
 }
 
@@ -214,6 +241,7 @@ impl View {
         yaw: f32,
         pose: crate::game::Pose<'_>,
         tween: Option<(crate::game::Pose<'_>, f32)>,
+        left_hand: bool,
     ) -> Option<Self> {
         let socket = pose.current.last().filter(|face| face.flags & 1 != 0)?;
         let id = socket.mesh_triangle;
@@ -225,7 +253,12 @@ impl View {
                 blend,
             ))
         });
-        let world = |point| crate::mover::rotate(point, Vec3(0.0, yaw, 0.0));
+        let world = |mut point: Vec3| {
+            if left_hand {
+                point.1 *= -1.0;
+            }
+            crate::mover::rotate(point, Vec3(0.0, yaw, 0.0))
+        };
         let [a, b, c] = [0, 1, 2].map(|i| {
             world(tween_face(
                 (socket, next, pose.fraction),
@@ -453,15 +486,13 @@ impl Frame {
         {
             if point.visible {
                 let model = view.in_model(point.position, Vec3(1.0, 0.0, 0.0), 1.0);
-                self.draw_lit_faces(
-                    &map.objective_art.control[owner.unwrap_or(2)],
+                self.draw_world_model(
+                    map,
+                    view,
+                    point.position,
                     &model,
                     time,
-                    false,
-                    None,
-                    None,
-                    &map.scene_lights,
-                    None,
+                    &map.objective_art.control[owner.unwrap_or(2)],
                     None,
                 );
             }
@@ -489,17 +520,7 @@ impl Frame {
                 continue;
             };
             let model = view.in_model(position, Vec3(yaw.cos(), yaw.sin(), 0.0), 1.0);
-            self.draw_lit_faces(
-                pose.current,
-                &model,
-                time,
-                false,
-                Some(pose),
-                None,
-                &map.scene_lights,
-                None,
-                None,
-            );
+            self.draw_world_model(map, view, position, &model, time, pose.current, Some(pose));
         }
     }
 
@@ -658,9 +679,11 @@ impl Frame {
         time: f32,
         parent: Option<&crate::mover::Mover>,
     ) {
-        if view.point(prop.position).2 + prop.radius < NEAR {
+        let screen = view.point(prop.position);
+        if screen.2 + prop.radius < NEAR || screen.0.abs() > screen.2.max(0.0) * 2.5 + prop.radius {
             return;
         }
+        let world_view = view;
         let now = prop.rotation + prop.rotation_rate * time;
         if prop.rotation_rate.dot(prop.rotation_rate) > 0.0 {
             let rotate = crate::mover::rotate;
@@ -695,6 +718,18 @@ impl Frame {
                 ]
                 .map(|axis| crate::mover::rotate(axis, prop.rotation)),
             });
+        let actor =
+            (lighting.is_none() && parent.is_none() && prop.cinematic.is_none()).then(|| {
+                ActorLighting {
+                    world_view,
+                    lights: map
+                        .scene_lights
+                        .iter()
+                        .filter(|light| light.reaches(prop.position))
+                        .collect(),
+                    ambient: [0.37 + prop.ambient_glow; 3],
+                }
+            });
         self.draw_model_faces(
             pose.map_or(prop.faces.as_slice(), |pose| pose.current),
             &view,
@@ -706,7 +741,10 @@ impl Frame {
             parent,
             None,
             None,
-            lighting.as_ref().map(ModelLighting::Sky),
+            lighting
+                .as_ref()
+                .map(ModelLighting::Sky)
+                .or_else(|| actor.as_ref().map(ModelLighting::Actor)),
             None,
         );
     }
@@ -804,21 +842,23 @@ impl Frame {
         let attach = |weapon, point, age| view.attach_muzzle(map, muzzle, weapon, point, zoom, age);
         self.draw_flags(map, &view, game.time, game.flag_models(map, body_blend));
         self.draw_control_points(map, &view, game.time, game.control_owners());
+        let mut shadows = crate::game::decals::Marks::default();
         for (position, direction, pose, launch) in game.translocator_modules(map) {
+            if game.show_decals && launch.is_some() {
+                self.project_shadow(map, &view, &mut shadows, position, 1);
+            }
             let position = launch.map_or(position, |age| {
                 attach(Weapon::Translocator, position, Some(age))
             });
             let model = view.in_model(position, direction, 1.0);
-            self.draw_lit_faces(
-                pose.current,
+            self.draw_world_model(
+                map,
+                &view,
+                position,
                 &model,
                 game.time,
-                false,
+                pose.current,
                 Some(pose),
-                None,
-                &map.scene_lights,
-                None,
-                None,
             );
         }
         for (barrel, offset) in game.training_barrels(map) {
@@ -830,23 +870,23 @@ impl Frame {
         }
         if let Some((position, pose)) = game.training_nali(map) {
             let model = view.in_model(position, Vec3(1.0, 0.0, 0.0), 1.0);
-            self.draw_lit_faces(
-                pose.current,
+            self.draw_world_model(
+                map,
+                &view,
+                position,
                 &model,
                 game.time,
-                false,
+                pose.current,
                 Some(pose),
-                None,
-                &map.scene_lights,
-                None,
-                None,
             );
         }
         for (origin, direction, base, pose, rise) in game.turret_models(map) {
             self.draw_turret(map, &view, game.time, origin, direction, base, pose, rise);
         }
         for drop in &game.drops {
-            let template = &map.props[drop.prop];
+            let Some(template) = drop.template(map) else {
+                continue;
+            };
             let model = View {
                 eye: view.eye - (drop.position - template.position),
                 ..view
@@ -938,6 +978,41 @@ impl Frame {
                     None
                 };
                 let (position, yaw) = fighter.body_transform(body_blend);
+                let screen = view.point(position);
+                if screen.2 < -70.0 || screen.0.abs() > screen.2 * 2.5 + 140.0 {
+                    continue;
+                }
+                let lighting = ActorLighting {
+                    world_view: view,
+                    ambient: self
+                        .weapon_ambient(map, position)
+                        .map(|level| 0.28 + level * 0.60),
+                    lights: map
+                        .scene_lights
+                        .iter()
+                        .filter(|light| {
+                            light.reaches(position)
+                                && map
+                                    .collision
+                                    .ray(position, light.position() - position)
+                                    .is_none()
+                        })
+                        .collect(),
+                };
+                if game.show_decals && !cloak && fighter.health > 0 {
+                    let light = lighting.lights.iter().min_by(|a, b| {
+                        let distance = |light: &crate::light::Light| {
+                            let delta = light.position() - position;
+                            delta.dot(delta)
+                        };
+                        distance(a).total_cmp(&distance(b))
+                    });
+                    let offset = light.map_or(Vec3(0.1, 0.1, 0.0), |light| {
+                        let direction = crate::mover::unit(position - light.position());
+                        Vec3(direction.0, direction.1, -direction.2.abs())
+                    }) * crate::collision::PLAYER_RADIUS;
+                    self.project_shadow(map, &view, &mut shadows, position + offset, 0);
+                }
                 let model = view.in_model(position, Vec3(yaw.cos(), yaw.sin(), 0.0), 1.0);
                 let palette = fighter.character(map).map(|(character, model)| {
                     (
@@ -956,29 +1031,45 @@ impl Frame {
                     None,
                     skin,
                     palette,
-                    None,
+                    Some(ModelLighting::Actor(&lighting)),
                     tween,
                 );
                 if fighter.health > 0
                     && fighter.has_weapon()
                     && let Some(art) = map.arsenal.get(&fighter.weapon)
-                    && let Some(hand) = view.weapon_attachment(position, yaw, pose, tween)
                 {
-                    let firing = art.held_fire[usize::from(fighter.last_alt)]
-                        .sample(game.time - fighter.fired_at);
-                    self.draw_lit_faces(
-                        firing.map_or(art.held.as_slice(), |pose| pose.current),
-                        &hand,
-                        game.time,
-                        false,
-                        firing,
-                        skin.map(|_| 1.0),
-                        &[],
-                        None,
-                        skin,
-                    );
+                    for index in 0..=usize::from(fighter.dual_enforcers()) {
+                        let Some(hand) =
+                            view.weapon_attachment(position, yaw, pose, tween, index == 1)
+                        else {
+                            continue;
+                        };
+                        let (fired, alt) = if fighter.dual_enforcers() {
+                            fighter.enforcer_hand_shot(index)
+                        } else {
+                            (fighter.fired_at, fighter.last_alt)
+                        };
+                        let firing = art.held_fire[usize::from(alt)].sample(game.time - fired);
+                        self.draw_model_faces(
+                            firing.map_or(art.held.as_slice(), |pose| pose.current),
+                            &hand,
+                            game.time,
+                            false,
+                            firing,
+                            skin.map(|_| 1.0),
+                            &[],
+                            None,
+                            skin,
+                            None,
+                            Some(ModelLighting::Actor(&lighting)),
+                            None,
+                        );
+                    }
                 }
             }
+        }
+        for shadow in shadows.visible() {
+            self.draw_faces_in_view(shadow, &view, game.time, false, None, None);
         }
         for hit in &game.blood_hits {
             hit.draw(&map.blood, game.time, |point, image, scale, puff| {
@@ -1097,11 +1188,18 @@ impl Frame {
                 } else {
                     None
                 };
-                let muzzle = weapon
-                    .flash
-                    .as_ref()
-                    .is_some_and(|flash| game.time - player.fired_at < flash.length)
-                    .then_some(player.fired_count as usize);
+                let dual = player.dual_enforcers();
+                let muzzle = |art: &crate::game::WeaponAssets, fired_at| {
+                    art.flash
+                        .as_ref()
+                        .is_some_and(|flash| game.time - fired_at < flash.length)
+                        .then_some(player.fired_count as usize)
+                };
+                let right_fired = if dual {
+                    player.enforcer_hand_shot(0).0
+                } else {
+                    player.fired_at
+                };
                 self.draw_weapon_view(
                     map,
                     camera,
@@ -1109,10 +1207,23 @@ impl Frame {
                     weapon,
                     pose,
                     game.time,
-                    muzzle,
+                    muzzle(weapon, right_fired),
                     skin,
                     walk_bob,
                 );
+                if dual && let Some(left) = weapon.enforcer_offhand.as_deref() {
+                    self.draw_weapon_view(
+                        map,
+                        camera,
+                        Weapon::Enforcer,
+                        left,
+                        player.enforcer_hand_pose(left, 1, game.time),
+                        game.time,
+                        muzzle(left, player.enforcer_hand_shot(1).0),
+                        skin,
+                        walk_bob,
+                    );
+                }
                 if player.weapon == Weapon::Shock
                     && let Some(tip) = shock_tip
                 {
@@ -1204,17 +1315,7 @@ impl Frame {
             axis(Vec3(0.0, 0.0, 1.0)),
             Vec3(scale, scale, scale),
         );
-        self.draw_lit_faces(
-            faces,
-            &model,
-            time,
-            false,
-            None,
-            None,
-            &map.scene_lights,
-            None,
-            None,
-        );
+        self.draw_world_model(map, view, origin, &model, time, faces, None);
     }
 
     fn projected_muzzle(&self, weapon: Weapon, Vec3(x, y, z): Vec3) -> (Weapon, Vec3) {
@@ -1266,6 +1367,47 @@ impl Frame {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn project_shadow(
+        &self,
+        map: &Map,
+        view: &View,
+        shadows: &mut crate::game::decals::Marks,
+        position: Vec3,
+        kind: usize,
+    ) {
+        let Some((texture, scale)) = &map.shadows[kind] else {
+            return;
+        };
+        let local = view.point(position);
+        if local.2 < -20.0 || local.0.abs() > local.2 * 1.6 + 130.0 {
+            return;
+        }
+        let depth = if kind == 0 { 300.0 } else { 320.0 };
+        let Some((point, normal, hull)) =
+            map.collision
+                .projectile_contact(position, Vec3(0.0, 0.0, -depth), 0.0, 0.0)
+        else {
+            return;
+        };
+        if let Some(index) = map
+            .movers
+            .iter()
+            .position(|mover| mover.collision_hull() == Some(hull))
+        {
+            shadows.project_mover(
+                &map.movers,
+                index,
+                point,
+                normal,
+                texture,
+                *scale,
+                f32::INFINITY,
+            );
+        } else {
+            shadows.project(&map.faces, point, normal, texture, *scale, f32::INFINITY);
+        }
+    }
+
     fn draw_weapon_view(
         &mut self,
         map: &Map,
@@ -1298,7 +1440,13 @@ impl Frame {
             lights: map
                 .scene_lights
                 .iter()
-                .filter(|light| light.reaches(camera.position))
+                .filter(|light| {
+                    light.reaches(camera.position)
+                        && map
+                            .collision
+                            .ray(camera.position, light.position() - camera.position)
+                            .is_none()
+                })
                 .collect(),
             ambient: self.weapon_ambient(map, camera.position),
         };
@@ -1807,31 +1955,48 @@ impl Frame {
         rise: f32,
     ) {
         let model = view.in_model(origin, direction, 1.0);
-        self.draw_lit_faces(
-            base,
-            &model,
+        self.draw_world_model(map, view, origin, &model, time, base, None);
+        if let Some(pose) = pose {
+            let raised = origin + Vec3(0.0, 0.0, rise);
+            let model = view.in_model(raised, direction, 1.0);
+            self.draw_world_model(map, view, raised, &model, time, pose.current, Some(pose));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_model(
+        &mut self,
+        map: &Map,
+        view: &View,
+        origin: Vec3,
+        model: &View,
+        time: f32,
+        faces: &[Face],
+        pose: Option<crate::game::Pose<'_>>,
+    ) {
+        let lighting = ActorLighting {
+            world_view: *view,
+            lights: map
+                .scene_lights
+                .iter()
+                .filter(|light| light.reaches(origin))
+                .collect(),
+            ambient: [0.42; 3],
+        };
+        self.draw_model_faces(
+            faces,
+            model,
             time,
             false,
+            pose,
+            None,
+            &[],
             None,
             None,
-            &map.scene_lights,
             None,
+            Some(ModelLighting::Actor(&lighting)),
             None,
         );
-        if let Some(pose) = pose {
-            let model = view.in_model(origin + Vec3(0.0, 0.0, rise), direction, 1.0);
-            self.draw_lit_faces(
-                pose.current,
-                &model,
-                time,
-                false,
-                Some(pose),
-                None,
-                &map.scene_lights,
-                None,
-                None,
-            );
-        }
     }
 
     fn draw_world_effect(
@@ -2410,6 +2575,16 @@ impl Frame {
                     * (1.0 / face.vertices.len() as f32)
                     - view.eye;
                 lighting.sample(center, normal, time)
+            } else if let Some(ModelLighting::Actor(lighting)) = lighting {
+                let center = face
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .fold(Vec3::default(), |sum, (i, vertex)| {
+                        sum + position(i, *vertex)
+                    })
+                    * (1.0 / face.vertices.len() as f32);
+                lighting.sample(view, center, normal, time)
             } else if lights.is_empty() {
                 [0.93 + normal.dot(Vec3(-0.34, 0.43, 0.69)) * 0.32; 3]
             } else {
@@ -2787,7 +2962,6 @@ fn weapon_bob(weapon: &crate::game::WeaponAssets, walk: Vec3) -> Vec3 {
 fn weapon_view_zoom(weapon: Weapon, width: usize, height: usize) -> f32 {
     let vertical_focal = match weapon {
         Weapon::Flak => height as f32 * 0.52,
-        Weapon::Translocator => height as f32 * 0.62,
         Weapon::Bio | Weapon::Rocket => height as f32 * (2.0 / 3.0),
         Weapon::Hammer => height as f32 * 0.80,
         // Match the 16:9 weapon view on wider displays.

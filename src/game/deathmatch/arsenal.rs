@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 pub(super) struct Inventory {
     owned: [bool; Weapon::ALL.len()],
+    pub(super) dual_enforcer: bool,
     ammo: [u16; Weapon::ALL.len()],
     capacity_override: [Option<u16>; Weapon::ALL.len()],
 }
@@ -12,6 +13,7 @@ impl Inventory {
     pub fn empty() -> Self {
         Self {
             owned: [false; Weapon::ALL.len()],
+            dual_enforcer: false,
             ammo: [0; Weapon::ALL.len()],
             capacity_override: [None; Weapon::ALL.len()],
         }
@@ -19,8 +21,8 @@ impl Inventory {
 
     pub fn new(map: &Map) -> Self {
         let mut inventory = Self::empty();
-        inventory.pickup(&map.arsenal, Weapon::Hammer);
-        inventory.pickup(&map.arsenal, Weapon::Enforcer);
+        inventory.grant_weapon(&map.arsenal, Weapon::Hammer);
+        inventory.grant_weapon(&map.arsenal, Weapon::Enforcer);
         inventory
     }
 
@@ -75,6 +77,11 @@ impl Inventory {
         self.capacity_override[weapon.ammo_pool()].unwrap_or_else(|| max_ammo(art, weapon))
     }
 
+    pub fn grant_weapon(&mut self, art: &HashMap<Weapon, WeaponAssets>, weapon: Weapon) {
+        self.owned[weapon as usize] = true;
+        self.grant_ammo(art, weapon, initial_ammo(art, weapon));
+    }
+
     pub fn pickup(&mut self, art: &HashMap<Weapon, WeaponAssets>, weapon: Weapon) -> bool {
         self.pickup_with_ammo(art, weapon, initial_ammo(art, weapon))
     }
@@ -86,9 +93,16 @@ impl Inventory {
         quantity: u16,
     ) -> bool {
         let new = !self.owns(weapon);
+        let second = weapon == Weapon::Enforcer && !new && !self.dual_enforcer;
+        self.dual_enforcer |= second;
         self.owned[weapon as usize] = true;
+        let quantity = if second {
+            initial_ammo(art, weapon)
+        } else {
+            quantity
+        };
         let ammo = self.grant_ammo(art, weapon, quantity);
-        new || ammo
+        new || second || ammo
     }
 
     pub fn spend(&mut self, weapon: Weapon, quantity: u16) -> bool {
@@ -127,8 +141,15 @@ impl Inventory {
 
     pub fn preferred_with_favorite(&self, distance: f32, favorite: Option<Weapon>) -> Weapon {
         // Stock Bot.SwitchToBestWeapon adds 0.22 on a 0–1 rating scale.
-        let score =
-            |weapon| rating(weapon, distance) + if Some(weapon) == favorite { 22.0 } else { 0.0 };
+        let score = |weapon| {
+            rating(weapon, distance)
+                + if Some(weapon) == favorite { 22.0 } else { 0.0 }
+                + if weapon == Weapon::Enforcer && self.dual_enforcer {
+                    15.0
+                } else {
+                    0.0
+                }
+        };
         Weapon::ALL
             .into_iter()
             .filter(|&weapon| weapon != Weapon::Translocator && self.usable(weapon))
