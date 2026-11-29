@@ -18,6 +18,7 @@ pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 450;
 const NEAR: f32 = 4.0;
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub position: Vec3,
     pub yaw: f32,
@@ -699,6 +700,12 @@ impl Frame {
         body_blend: f32,
         scoreboard: bool,
     ) {
+        if game.waiting_to_start() {
+            self.roll = 0.0;
+            self.zoom = (0.5 * fov.to_radians()).tan().recip();
+            self.draw_scene(map, camera, game.scene_time(), true);
+            return;
+        }
         let player = &game.fighters[0];
         let end_camera = game.assault_end_camera(map);
         let piloting = end_camera.is_none() && game.guidance_left().is_some();
@@ -732,7 +739,7 @@ impl Frame {
         self.draw_scene(
             map,
             camera,
-            game.time,
+            game.scene_time(),
             game.mode() != crate::game::deathmatch::Mode::Assault,
         );
         self.layer(Layer::World);

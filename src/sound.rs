@@ -1,9 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    fs, io,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 
 use crate::map::Vec3;
 use crate::package::{Export, Package, invalid};
@@ -397,7 +392,6 @@ pub struct Mixer {
     cursors: Vec<f64>,
     mix: Vec<[f32; 2]>,
     voices: Vec<Voice>,
-    announcer_queue: VecDeque<SoundEvent>,
     weapon_loop: Option<(Arc<Wave>, f64)>,
     world_loops: HashMap<LoopId, MovingEmitter>,
 }
@@ -434,7 +428,6 @@ impl Mixer {
             cursors: Vec::new(),
             mix: Vec::new(),
             voices: Vec::new(),
-            announcer_queue: VecDeque::new(),
             weapon_loop: None,
             world_loops: HashMap::new(),
         }
@@ -476,14 +469,10 @@ impl Mixer {
             return;
         }
         if event.slot == Some(SoundSlot::Announcer)
-            && self
-                .voices
-                .iter()
-                .any(|voice| voice.event.slot == event.slot)
+            && self.voices.iter().any(|voice| {
+                voice.event.slot == event.slot && Arc::ptr_eq(&voice.event.wave, &event.wave)
+            })
         {
-            if self.announcer_queue.len() < 8 {
-                self.announcer_queue.push_back(event);
-            }
             return;
         }
         if event.slot.is_some() {
@@ -503,6 +492,18 @@ impl Mixer {
             }
         }
         self.voices.push(Voice { event, cursor: 0.0 });
+    }
+
+    fn play_events(&mut self, events: SoundEvents) {
+        let last_announcement = events
+            .0
+            .iter()
+            .rposition(|event| event.slot == Some(SoundSlot::Announcer));
+        for (index, event) in events.0.into_iter().enumerate() {
+            if event.slot != Some(SoundSlot::Announcer) || Some(index) == last_announcement {
+                self.play(event);
+            }
+        }
     }
 
     fn keep_bio_charges(&mut self, mut active: impl FnMut(usize) -> bool) {
@@ -574,14 +575,6 @@ impl Mixer {
             }
             (*cursor as usize) < count
         });
-        if !self
-            .voices
-            .iter()
-            .any(|voice| voice.event.slot == Some(SoundSlot::Announcer))
-            && let Some(next) = self.announcer_queue.pop_front()
-        {
-            self.play(next);
-        }
     }
 
     fn write_pcm(&self, output: &mut [i16], effects_gain: f32, music: &[i16], music_gain: f32) {
@@ -636,6 +629,36 @@ mod tests {
         assert_eq!(next_frame(false), frame);
         assert_eq!(next_frame(true), [0; 2]);
         assert_eq!(next_frame(false), [0; 2]);
+    }
+
+    #[test]
+    fn announcer_plays_latest_call_without_restarting_or_queuing_duplicates() {
+        let mut mixer = Mixer::new();
+        let headshot = wave(16);
+        let double = wave(8);
+        let monster = wave(5);
+        let mut events = SoundEvents::default();
+        events.announce(headshot.clone());
+        mixer.play_events(events);
+        mixer.mix_effects(1, &[], Vec3::default(), Vec3::default(), false);
+
+        let mut events = SoundEvents::default();
+        events.announce(double);
+        events.announce(monster.clone());
+        mixer.play_events(events);
+        assert_eq!(mixer.voices.len(), 1);
+        assert!(Arc::ptr_eq(&mixer.voices[0].event.wave, &monster));
+        mixer.mix_effects(1, &[], Vec3::default(), Vec3::default(), false);
+
+        let mut events = SoundEvents::default();
+        events.announce(headshot);
+        events.announce(monster.clone());
+        mixer.play_events(events);
+        assert_eq!(mixer.voices[0].cursor, 1.0);
+        mixer.mix_effects(8, &[], Vec3::default(), Vec3::default(), false);
+        assert!(mixer.voices.is_empty());
+        mixer.mix_effects(8, &[], Vec3::default(), Vec3::default(), false);
+        assert!(mixer.mix.iter().all(|frame| *frame == [0.0; 2]));
     }
 
     #[test]
@@ -901,9 +924,7 @@ pub mod device {
         }
 
         pub fn play_events(&mut self, events: SoundEvents) {
-            for event in events.0 {
-                self.mixer.play(event);
-            }
+            self.mixer.play_events(events);
         }
 
         pub fn keep_bio_charges(&mut self, active: impl FnMut(usize) -> bool) {

@@ -49,6 +49,18 @@ impl Hud {
     ) -> i32 {
         frame.begin_ui(false);
         let scale = (game.hud_scale * frame.width as f32 / 1280.0).clamp(0.55, 1.6);
+        if game.waiting_to_start() {
+            let y = (frame.height as f32 * 0.14) as i32;
+            self.centered(frame, y, scale * 1.2, &map.title, [0.94, 0.97, 1.0]);
+            self.centered(
+                frame,
+                y + (26.0 * scale) as i32,
+                scale,
+                result_help,
+                [0.94, 0.97, 1.0],
+            );
+            return 0;
+        }
         if scoreboard || game.finished {
             self.draw_scoreboard(frame, game, map, result_help);
             if let Some(subtitle) = game.ctf_tutorial_subtitle(map) {

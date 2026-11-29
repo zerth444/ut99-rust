@@ -240,6 +240,17 @@ impl Frontend {
             _ => unreachable!("starting a match requires a launch action"),
         }
     }
+
+    pub(crate) fn prepare_match(
+        &self,
+        map: &Map,
+        start: usize,
+        action: Action,
+        settings: &Settings,
+    ) -> Match {
+        self.start_match(map, start, action, settings)
+            .with_preview(map)
+    }
 }
 
 fn map_names(paths: &[PathBuf]) -> Vec<String> {
@@ -1723,7 +1734,7 @@ impl Layout {
     }
 }
 
-fn key_name(key: u16) -> String {
+pub(crate) fn key_name(key: u16) -> String {
     match key {
         VK_LBUTTON => "MOUSE 1".into(),
         VK_RBUTTON => "MOUSE 2".into(),

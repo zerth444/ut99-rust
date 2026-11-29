@@ -10,6 +10,7 @@ pub(crate) mod dm_training;
 mod guidance;
 mod navigation;
 mod objectives;
+mod preview;
 mod radio;
 mod timestep;
 pub(crate) mod translocation;
@@ -1026,6 +1027,10 @@ pub struct Match {
     assault: Option<assault::Round>,
     initial_starts: Vec<bool>,
     preferred_start: usize,
+    preview_enabled: bool,
+    preview: Option<preview::Preview>,
+    scene_offset: f32,
+    wait_for_start_jump_release: bool,
     pub time: f32,
     pub fighters: Vec<Fighter>,
     pub finished: bool,
@@ -1111,6 +1116,10 @@ impl Match {
                 .map(|data| assault::Round::new(data, 0, None)),
             initial_starts: map.starts.iter().map(|start| start.enabled).collect(),
             preferred_start: start,
+            preview_enabled: false,
+            preview: None,
+            scene_offset: 0.0,
+            wait_for_start_jump_release: false,
             time: 0.0,
             fighters: Vec::with_capacity(rules.bots + 1),
             finished: false,
@@ -1151,6 +1160,29 @@ impl Match {
         };
         game.spawn_all(map);
         game
+    }
+
+    pub(crate) fn with_preview(mut self, map: &Map) -> Self {
+        self.preview_enabled =
+            !self.training_assault() && !self.training_deathmatch() && !self.training_ctf();
+        self.enter_preview(map);
+        self
+    }
+
+    fn enter_preview(&mut self, map: &Map) {
+        if self.preview_enabled {
+            self.preview = Some(preview::Preview::new(self.fighters[0].camera(map)));
+        }
+    }
+
+    pub(crate) fn waiting_to_start(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    pub(crate) fn scene_time(&self) -> f32 {
+        self.preview
+            .as_ref()
+            .map_or(self.scene_offset + self.time, |preview| preview.elapsed)
     }
 
     fn spawn_all(&mut self, map: &Map) {
@@ -1630,12 +1662,15 @@ impl Match {
             .filter(|_| self.rules.mode == Mode::Assault)
             .map(|data| assault::Round::new(data, 0, None));
         self.reset_round(map);
+        self.enter_preview(map);
     }
 
     fn reset_round(&mut self, map: &mut Map) {
         self.teleports = crate::teleport::Bursts::default();
         self.cheats.flight = Flight::Walk;
         self.time = 0.0;
+        self.scene_offset = 0.0;
+        self.wait_for_start_jump_release = false;
         self.finished = false;
         self.overtime = false;
         self.guidance_lost_until = 0.0;
@@ -2077,6 +2112,9 @@ impl Match {
     }
 
     pub fn player_view(&self, map: &Map) -> Camera {
+        if let Some(preview) = &self.preview {
+            return preview.camera;
+        }
         if let Some(camera) = self.result_camera(map) {
             return camera;
         }
@@ -2095,7 +2133,11 @@ impl Match {
     }
 
     pub(crate) fn render_view(&self, map: &Map, blend: f32) -> Camera {
-        if self.finished || self.pilot_index().is_some() || self.assault_end_camera(map).is_some() {
+        if self.waiting_to_start()
+            || self.finished
+            || self.pilot_index().is_some()
+            || self.assault_end_camera(map).is_some()
+        {
             return self.player_view(map);
         }
         if let Some(camera) = self.death_camera(map, blend) {
@@ -2283,8 +2325,23 @@ impl Match {
         (message, sounds)
     }
 
-    pub fn step(&mut self, map: &mut Map, command: Command, dt: f32) -> SoundEvents {
+    pub fn step(&mut self, map: &mut Map, mut command: Command, dt: f32) -> SoundEvents {
         let mut sounds = SoundEvents::default();
+        if let Some(preview) = &mut self.preview {
+            if preview.step(map, command, dt) {
+                let elapsed = preview.elapsed;
+                self.preview = None;
+                self.reset_round(map);
+                self.scene_offset = elapsed;
+                self.wait_for_start_jump_release = command.jump;
+                self.fighters[0].wait_for_fire_release = command.primary || command.alternate;
+            }
+            return sounds;
+        }
+        if self.wait_for_start_jump_release {
+            self.wait_for_start_jump_release = command.jump;
+            command.jump = false;
+        }
         if self.finished {
             if command.restart {
                 self.restart(map);
@@ -6770,6 +6827,87 @@ mod tests {
             .grant_ammo(&map.arsenal, Weapon::Redeemer, 1);
         player.weapon = Weapon::Redeemer;
         (map, game)
+    }
+
+    #[test]
+    #[ignore = "requires the local GOTY map"]
+    fn match_preview_freezes_round_and_consumes_the_start_button() {
+        for start in [
+            Command {
+                jump: true,
+                ..Command::default()
+            },
+            Command {
+                primary: true,
+                ..Command::default()
+            },
+        ] {
+            let (mut map, game) = flight_fixture();
+            let mut game = game.with_preview(&map);
+            let mut clock = Timestep::default();
+            let spawn_eye = game.player_view(&map).position;
+            let bot_position = game.fighters[1].walker.position;
+            let round_time = game.remaining();
+
+            clock.advance(&mut game, &mut map, start, [false; 2], false, 1.0 / 60.0);
+            assert!(
+                game.waiting_to_start(),
+                "a button held while loading should not start the match"
+            );
+            let fly = Command {
+                movement: [1.0, 0.0],
+                look: [0.0, 0.5],
+                ..Command::default()
+            };
+            for _ in 0..120 {
+                clock.advance(
+                    &mut game,
+                    &mut map,
+                    Command {
+                        look: [0.0; 2],
+                        ..fly
+                    },
+                    [false; 2],
+                    false,
+                    1.0 / 60.0,
+                );
+            }
+            clock.advance(&mut game, &mut map, fly, [false; 2], false, 1.0 / 60.0);
+            let preview = game.player_view(&map);
+            assert!(preview.position.0 > spawn_eye.0 + 100.0 && preview.pitch > 0.4);
+            assert_eq!(game.time, 0.0);
+            assert_eq!(game.remaining(), round_time);
+            assert_eq!(
+                (game.fighters[1].walker.position - bot_position)
+                    .dot(game.fighters[1].walker.position - bot_position),
+                0.0
+            );
+
+            let scene_time = game.scene_time();
+            clock.advance(&mut game, &mut map, start, [false; 2], false, 1.0 / 120.0);
+            assert!(!game.waiting_to_start());
+            assert_eq!(game.remaining(), round_time);
+            assert_eq!(game.scene_time(), scene_time);
+            assert!(game.player_view(&map).position.0 < preview.position.0 - 100.0);
+            for _ in 0..90 {
+                clock.advance(&mut game, &mut map, start, [false; 2], false, 1.0 / 60.0);
+            }
+            assert!(game.remaining() < round_time);
+            assert_eq!(game.fighters[0].fired_count, 0);
+            assert!(game.fighters[0].walker.grounded);
+
+            game.finished = true;
+            game.step(
+                &mut map,
+                Command {
+                    restart: true,
+                    ..Command::default()
+                },
+                1.0 / 120.0,
+            );
+            assert!(game.waiting_to_start());
+            assert_eq!(game.remaining(), round_time);
+        }
     }
 
     #[test]

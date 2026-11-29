@@ -175,7 +175,8 @@ unsafe fn message_loop(
     let mut pilot_view = None;
     let mut practice_arena = None;
     let mut ladder_stage = None;
-    let mut deathmatch = match_rules.map(|rules| deathmatch::Match::new(map, start, rules));
+    let mut deathmatch =
+        match_rules.map(|rules| deathmatch::Match::new(map, start, rules).with_preview(map));
     let mut obs_announced = false;
     set_window_size(window, settings.resolution);
     if obs || settings.fullscreen {
@@ -205,7 +206,7 @@ unsafe fn message_loop(
                     frame = Frame::hardware(map);
                 }
                 ladder_stage = action.ladder_stage();
-                deathmatch = Some(frontend.start_match(map, start, action, settings));
+                deathmatch = Some(frontend.prepare_match(map, start, action, settings));
             }
             Action::Quit => return Ok(()),
             _ => {}
@@ -425,10 +426,10 @@ unsafe fn message_loop(
                                                     start = 6.min(map.starts.len() - 1);
                                                 }
                                                 ladder_stage = action.ladder_stage();
-                                                deathmatch = Some(
-                                                    frontend
-                                                        .start_match(map, start, action, settings),
-                                                );
+                                                deathmatch =
+                                                    Some(frontend.prepare_match(
+                                                        map, start, action, settings,
+                                                    ));
                                             }
                                             _ => {
                                                 game = Practice::new(map);
@@ -585,7 +586,7 @@ unsafe fn message_loop(
                                         }
                                         ladder_stage = action.ladder_stage();
                                         deathmatch = Some(
-                                            frontend.start_match(map, start, action, settings),
+                                            frontend.prepare_match(map, start, action, settings),
                                         );
                                         match_clock.clear();
                                     }
@@ -691,7 +692,7 @@ unsafe fn message_loop(
                     Ok(arena) => {
                         *map = arena;
                         start = 6.min(map.starts.len() - 1);
-                        deathmatch = Some(frontend.start_match(
+                        deathmatch = Some(frontend.prepare_match(
                             map,
                             start,
                             Action::StartLadder(mode, next),
@@ -857,6 +858,7 @@ unsafe fn message_loop(
                     let scoreboard = active
                         && !console.open
                         && briefing_page.is_none()
+                        && !game.waiting_to_start()
                         && (scoreboard_held || game.tutorial_forces_scoreboard());
                     frame.draw_deathmatch(
                         map,
@@ -870,7 +872,15 @@ unsafe fn message_loop(
                         hud.draw_assault_briefing(&mut frame, map, index);
                         0
                     } else {
-                        let result_help = if ladder_error {
+                        let preview_help;
+                        let result_help = if game.waiting_to_start() {
+                            preview_help = format!(
+                                "Press {} or {} to start",
+                                crate::frontend::key_name(jump_key),
+                                crate::frontend::key_name(fire)
+                            );
+                            &preview_help
+                        } else if ladder_error {
                             "Next map unavailable    Enter to retry"
                         } else if game.finished
                             && game.rated_capture_required()
