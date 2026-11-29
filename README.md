@@ -2,6 +2,12 @@
 
 Порт Unreal Tournament 1999 для Windows x64. Клиент написан на Rust и загружает карты, модели, анимации, текстуры и звук из оригинальной установки GOTY. Игровые данные и готовые сборки в репозиторий не входят.
 
+## Скриншоты
+
+![Facing Worlds — пламя факелов и отражения на полу базы](docs/screenshots/facing-worlds-base.png)
+
+![Facing Worlds — вид на башню и планету с моста](docs/screenshots/facing-worlds-tower.png)
+
 ## Текущее состояние
 
 В меню **New Game** можно выбрать карту и запустить локальный матч с ботами. Доступны Deathmatch, Team Deathmatch, Capture the Flag, Domination, Assault и Last Man Standing. В **Tournament** есть тренировки и турнирные ветки Deathmatch, CTF и Assault.
