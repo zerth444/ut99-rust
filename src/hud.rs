@@ -127,17 +127,19 @@ impl Hud {
                 map.hud
                     .draw_ctf_info(frame, icons, [red, blue], game.hud_scale);
             } else {
-                let team = if player.team == Some(0) {
-                    "Red"
-                } else {
-                    "Blue"
-                };
-                self.centered(
+                let scores = [red, blue].map(Some);
+                let scores = std::array::from_fn(|team| {
+                    scores[team].filter(|_| {
+                        game.fighters
+                            .iter()
+                            .any(|fighter| fighter.team == Some(team))
+                    })
+                });
+                map.hud.draw_team_scores(
                     frame,
-                    (22.0 * scale) as i32,
-                    scale,
-                    &format!("Red {red}   -   {blue} Blue    |    Team {team}"),
-                    white,
+                    &map.objective_art.control_icons,
+                    scores,
+                    game.hud_scale,
                 );
             }
         } else if let Some(lives) = game.lives_left(0) {

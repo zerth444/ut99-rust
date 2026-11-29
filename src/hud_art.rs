@@ -147,6 +147,61 @@ impl Art {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn draw_team_scores(
+        &self,
+        frame: &mut Frame,
+        icons: &[Option<Arc<Texture>>; 3],
+        scores: [Option<i16>; 2],
+        hud_scale: f32,
+    ) {
+        let width = frame.width as f32;
+        let height = frame.height as f32;
+        let scale = hud_scale * width / 1280.0;
+        let font = match frame.width {
+            ..512 => self.radio_fonts[0].as_ref(),
+            512..640 => self.announcement_fonts[1].as_ref(),
+            640..800 => self.announcement_fonts[3].as_ref(),
+            800..1024 => self.announcement_fonts[4].as_ref(),
+            _ => self.announcement_fonts[6].as_ref(),
+        };
+        for (team, (score, color)) in scores
+            .into_iter()
+            .zip([[1.0, 0.0, 0.0], [0.0, 0.5, 1.0]])
+            .enumerate()
+        {
+            let Some(score) = score else { continue };
+            let y = height - (336.0 + 128.0 * team as f32) * scale;
+            if let Some(icon) = &icons[team] {
+                let (w, h) = icon.size();
+                art(
+                    frame,
+                    icon.image(0.0),
+                    [width - 64.0 * scale, y, w * scale, h * scale],
+                    [0.0, 0.0, w, h],
+                    color,
+                );
+            }
+            let right = width - 66.0 * scale;
+            if let Some(font) = font {
+                let label = score.to_string();
+                let x = right - font.width(&label) as f32;
+                let y = y + (64.0 * scale - font.line_height() as f32) * 0.5;
+                font.draw_glyphs(frame, x, y, 1.0, &label, Some(color));
+            } else if let Some(elements) = &self.elements {
+                number(
+                    frame,
+                    elements.image(0.0),
+                    i32::from(score),
+                    right - 70.0 * scale,
+                    y + 16.0 * scale,
+                    scale,
+                    color,
+                );
+            }
+        }
+    }
+
     pub fn draw(&self, frame: &mut Frame, game: &State, arsenal: &HashMap<Weapon, WeaponAssets>) {
         let width = frame.width as f32;
         let height = frame.height as f32;

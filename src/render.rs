@@ -3821,6 +3821,29 @@ mod muzzle_tests {
                 let after = counter.weapon_image(0.0, Some(28)).bgra();
                 assert!(before.contains(&0xffff0000));
                 assert_ne!(before, after);
+                let (mut left, mut top, mut right, mut bottom) =
+                    (f32::INFINITY, f32::INFINITY, 0.0_f32, 0.0_f32);
+                for face in art.view.iter().filter(|face| {
+                    face.texture
+                        .as_deref()
+                        .is_some_and(|texture| std::ptr::eq(texture, counter))
+                }) {
+                    for &Vec3(x, y, z) in &face.vertices {
+                        let point = project(
+                            Vertex::point(Vec3(y, z, x)),
+                            640,
+                            480,
+                            weapon_view_zoom(weapon, 640, 480),
+                        )
+                        .position;
+                        left = left.min(point.0);
+                        top = top.min(point.1);
+                        right = right.max(point.0);
+                        bottom = bottom.max(point.1);
+                    }
+                }
+                assert!((536.0..558.0).contains(&left) && (610.0..630.0).contains(&right));
+                assert!((400.0..418.0).contains(&top) && (430.0..447.0).contains(&bottom));
             }
             let rest = crate::game::Pose {
                 current: &art.view,

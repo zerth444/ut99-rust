@@ -794,11 +794,11 @@ pub fn load(
             &mut waves,
             find_export(&assets, "botpack", "ControlSound", "Sound"),
         );
-        objectives.control_icons = ["I_TeamR", "I_TeamB", "I_TeamN"].map(|name| {
-            let id = find_export(&assets, "botpack", name, "Texture")?;
-            cached_texture(&assets, &mut textures, id)
-        });
     }
+    objectives.control_icons = ["I_TeamR", "I_TeamB", "I_TeamN"].map(|name| {
+        let id = find_export(&assets, "botpack", name, "Texture")?;
+        cached_texture(&assets, &mut textures, id)
+    });
     if has_flags {
         if let Some(class) = find_export(&assets, "botpack", "CTFFlag", "Class") {
             let (package, export) = assets.object(class);
@@ -1383,7 +1383,7 @@ pub fn load(
                     Weapon::Pulse => &[402, 403, 404, 405, 406, 407, 408, 409, 410, 411],
                     Weapon::Ripper => &[274, 276, 301, 346],
                     Weapon::Minigun => &[513, 517, 519, 522, 524, 529],
-                    Weapon::Flak => &[20, 269],
+                    Weapon::Flak => &[239, 273],
                     Weapon::Rocket => &[268, 269, 293],
                     Weapon::Sniper => &[24, 39, 45, 46, 47, 49],
                     Weapon::Redeemer => &[31, 34, 38, 40, 45, 47],
@@ -1420,12 +1420,6 @@ pub fn load(
                 let transform =
                     |point| rotate(product(point - mesh.origin, mesh.scale), mesh.rotation);
                 if let Some(Vec3(x, y, z)) = visual.player_offset {
-                    // Bring the Flak mesh back toward the eye and keep the muzzle in frame.
-                    let (x, z) = if weapon == Weapon::Flak {
-                        (x - 0.22, z + 0.20)
-                    } else {
-                        (x, z)
-                    };
                     let offset = Vec3(
                         x,
                         if offhand || matches!(weapon, Weapon::Redeemer | Weapon::Translocator) {
@@ -1435,6 +1429,11 @@ pub fn load(
                         },
                         z,
                     );
+                    let offset = if weapon == Weapon::Flak {
+                        offset + Vec3(-0.22, 0.07, -0.05)
+                    } else {
+                        offset
+                    };
                     let scale = visual.player_scale.unwrap_or(1.0);
                     let rocket_names = if weapon == Weapon::Rocket {
                         let (package, export) = assets.object(class);
