@@ -125,6 +125,7 @@ pub struct Fighter {
     enforcer_next_hand: usize,
     enforcer_hands: [(f32, bool); 2],
     dual_alt_started: Option<f32>,
+    dual_alt_recovered: Option<f32>,
     enforcer_recover: Option<f32>,
     hammer_charge: Option<f32>,
     pulse: Option<(bool, f32)>,
@@ -210,6 +211,7 @@ impl Fighter {
             enforcer_next_hand: 0,
             enforcer_hands: [(f32::NEG_INFINITY, false); 2],
             dual_alt_started: None,
+            dual_alt_recovered: None,
             enforcer_recover: None,
             hammer_charge: None,
             pulse: None,
@@ -323,15 +325,16 @@ impl Fighter {
         let delay = hand as f32 * ENFORCER_OFFHAND_DELAY;
         if let Some(started) = self.dual_alt_started {
             let starts = started + delay;
+            let before_windup = time < starts;
             let stops = self
-                .enforcer_recover
-                .filter(|&at| at >= started)
+                .dual_alt_recovered
+                .filter(|&at| at >= started || before_windup)
                 .map(|at| at + delay);
             if let Some(stops) = stops
                 && time >= stops
                 && fired < stops
             {
-                if alternate && fired >= starts {
+                if alternate && (fired >= starts || before_windup) {
                     let source = art
                         .alternate_motion
                         .hold_pose(stops - fired)
@@ -364,7 +367,7 @@ impl Fighter {
             }
             if alternate {
                 return (
-                    if fired >= starts {
+                    if fired >= starts || (before_windup && stops.is_some()) {
                         art.alternate_motion.hold_pose(time - fired).unwrap_or(idle)
                     } else {
                         idle
@@ -533,6 +536,7 @@ impl Fighter {
         self.enforcer_hands = [(f32::NEG_INFINITY, false); 2];
         self.enforcer_accuracy = [0.4; 2];
         self.dual_alt_started = None;
+        self.dual_alt_recovered = None;
         self.enforcer_recover = None;
         self.hammer_charge = None;
         self.fired_at = f32::NEG_INFINITY;
@@ -3673,6 +3677,9 @@ impl Match {
                     && !offhand_pending
                 {
                     fighter.enforcer_recover = Some(self.time);
+                    if dual {
+                        fighter.dual_alt_recovered = Some(self.time);
+                    }
                     fighter.enforcer_accuracy = [0.4; 2];
                     fighter.ready_at = self.time + art.map_or(0.0, |art| art.attack_end.duration());
                     return;
@@ -10303,6 +10310,24 @@ mod tests {
                 .enforcer_hand_animation(left, 1, windup + ENFORCER_OFFHAND_DELAY + 0.02)
                 .1
                 .is_some()
+        );
+
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, primary, &mut hits, &mut sounds);
+        game.time = game.fighters[0].ready_at;
+        game.fire(&map, 0, alternate, &mut hits, &mut sounds);
+        let left_pose = game.fighters[0]
+            .enforcer_hand_animation(left, 1, game.time)
+            .0;
+        assert!(
+            left.attack_end
+                .frames
+                .iter()
+                .any(|frame| std::ptr::eq(frame.as_slice(), left_pose.current))
         );
 
         game.announce(&map, 5, "Head Shot!", &mut sounds);
