@@ -32,7 +32,6 @@ pub fn show(
     map: &mut Map,
     start: usize,
     title: &str,
-    obs: bool,
     no_sound: bool,
     path: &Path,
     startup: bool,
@@ -83,7 +82,6 @@ pub fn show(
             window,
             map,
             start,
-            obs,
             no_sound,
             frontend.as_mut(),
             &mut settings,
@@ -131,7 +129,6 @@ unsafe fn message_loop(
     window: HWND,
     map: &mut Map,
     mut start: usize,
-    obs: bool,
     no_sound: bool,
     mut frontend: Option<&mut Frontend>,
     settings: &mut Settings,
@@ -180,9 +177,8 @@ unsafe fn message_loop(
     let mut ladder_stage = None;
     let mut deathmatch =
         match_rules.map(|rules| deathmatch::Match::new(map, start, rules).with_preview(map));
-    let mut obs_announced = false;
     set_window_size(window, settings.resolution);
-    if obs || settings.fullscreen {
+    if settings.fullscreen {
         toggle_borderless(window, &mut windowed);
     }
     unsafe {
@@ -199,7 +195,6 @@ unsafe fn message_loop(
             settings,
             settings_path,
             &mut windowed,
-            obs,
             MenuSession::Main,
         )? {
             action @ (Action::StartMatch(..) | Action::StartLadder(..)) => {
@@ -385,7 +380,6 @@ unsafe fn message_loop(
                                         settings,
                                         settings_path,
                                         &mut windowed,
-                                        obs,
                                         MenuSession::Match,
                                     )?;
                                     if action == Action::Quit {
@@ -414,7 +408,6 @@ unsafe fn message_loop(
                                             settings,
                                             settings_path,
                                             &mut windowed,
-                                            obs,
                                             MenuSession::Main,
                                         )?;
                                         match action {
@@ -561,7 +554,6 @@ unsafe fn message_loop(
                                 settings,
                                 settings_path,
                                 &mut windowed,
-                                obs,
                                 MenuSession::Practice,
                             )?;
                             if action == Action::Quit {
@@ -578,7 +570,6 @@ unsafe fn message_loop(
                                     settings,
                                     settings_path,
                                     &mut windowed,
-                                    obs,
                                     MenuSession::Main,
                                 )? {
                                     Action::Quit => return Ok(()),
@@ -853,7 +844,7 @@ unsafe fn message_loop(
                     let presenter = match &mut presenter {
                         Some(presenter) => presenter,
                         slot @ None => {
-                            slot.insert(Presenter::new(window, size, obs).map_err(|error| {
+                            slot.insert(Presenter::new(window, size).map_err(|error| {
                                 io::Error::other(format!("Creating match swap chain: {error}"))
                             })?)
                         }
@@ -944,10 +935,6 @@ unsafe fn message_loop(
                         )
                         .map_err(|error| io::Error::other(format!("Presenting match: {error}")))?
                     {
-                        if obs && !obs_announced {
-                            println!("OBS capture mode: {}x{}", size.0, size.1);
-                            obs_announced = true;
-                        }
                         stats.presented(Instant::now());
                     } else {
                         std::thread::sleep(Duration::from_millis(10));
@@ -1188,11 +1175,9 @@ unsafe fn message_loop(
                 let size = (client.right as u32, client.bottom as u32);
                 let presenter = match &mut presenter {
                     Some(presenter) => presenter,
-                    slot @ None => {
-                        slot.insert(Presenter::new(window, size, obs).map_err(|error| {
-                            io::Error::other(format!("Creating the VSync swap chain: {error}"))
-                        })?)
-                    }
+                    slot @ None => slot.insert(Presenter::new(window, size).map_err(|error| {
+                        io::Error::other(format!("Creating the VSync swap chain: {error}"))
+                    })?),
                 };
                 frame.width = size.0 as usize;
                 frame.height = size.1 as usize;
@@ -1240,10 +1225,6 @@ unsafe fn message_loop(
                         settings.antialiasing,
                     )
                     .map_err(|error| io::Error::other(format!("Presenting the frame: {error}")))?;
-                if obs && !obs_announced {
-                    println!("OBS capture mode: {}x{}", size.0, size.1);
-                    obs_announced = true;
-                }
                 if presented {
                     stats.presented(Instant::now());
                 } else {
@@ -1268,7 +1249,6 @@ fn run_frontend(
     settings: &mut Settings,
     settings_path: &Path,
     windowed: &mut Option<WINDOWPLACEMENT>,
-    obs: bool,
     session: MenuSession,
 ) -> io::Result<Action> {
     let resume = session.paused();
@@ -1500,9 +1480,7 @@ fn run_frontend(
             let size = (size[0] as u32, size[1] as u32);
             let presenter = match &mut *presenter {
                 Some(presenter) => presenter,
-                slot @ None => {
-                    slot.insert(Presenter::new(window, size, obs).map_err(io::Error::other)?)
-                }
+                slot @ None => slot.insert(Presenter::new(window, size).map_err(io::Error::other)?),
             };
             if !presenter
                 .draw(

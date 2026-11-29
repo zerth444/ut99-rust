@@ -26,7 +26,7 @@
 cargo +stable-x86_64-pc-windows-msvc build --locked --release
 ```
 
-Затем скопируйте клиент в корень своей установки GOTY, где находятся папки `Maps`, `System`, `Textures`, `Sounds` и `Music`. Ниже пример для установки в `local/goty`.
+Затем скопируйте клиент в корень своей установки GOTY, где находятся папки `Maps`, `System`, `Textures`, `Sounds` и `Music`. Ниже пример для установки в `local/goty`. Открывайте `UT99 Port.exe` напрямую. Он запускает главное меню игры.
 
 ```powershell
 Copy-Item -LiteralPath '.\target\release\ut99-rust.exe' -Destination '.\local\goty\UT99 Port.exe'
@@ -42,6 +42,8 @@ Copy-Item -LiteralPath '.\target\release\ut99-rust.exe' -Destination '.\local\go
 ```
 
 Остальные команды, включая прямой запуск матча, просмотр карты и экспорт BMP, перечислены в `ut99-rust.exe --help`.
+
+Для трансляции выберите окно **UT99 Rust** в источнике OBS **Захват игры**. При переключении между окном и полноэкранным режимом через F11 игра сохраняет то же окно.
 
 ## Управление в матче
 

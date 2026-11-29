@@ -75,7 +75,7 @@ mod tests {
             }
         }
         let window = Window(window);
-        let mut presenter = Presenter::new(window.0, (320, 200), false).unwrap();
+        let mut presenter = Presenter::new(window.0, (320, 200)).unwrap();
         let mut atlases = Vec::new();
         let mut atlas_sizes = Vec::new();
         let mut game = Match::new(&deck, 6, Rules::default());
@@ -135,12 +135,20 @@ mod tests {
             pitch: -0.85,
             yaw: 0.0,
         };
-        for (size, antialiasing) in [((320, 200), true), ((352, 224), false)] {
+        let chain = presenter.chain.clone();
+        for (size, antialiasing) in [
+            ((320, 200), true),
+            ((1920, 1080), false),
+            ((320, 200), true),
+        ] {
             (frame.width, frame.height) = (size.0 as usize, size.1 as usize);
             frame.draw(&face, &camera, 0.0);
             presenter
                 .draw(size, frame.commands.as_mut().unwrap(), false, antialiasing)
                 .unwrap();
+            let desc = unsafe { presenter.chain.GetDesc1() }.unwrap();
+            assert_eq!((desc.Width, desc.Height), size);
+            assert_eq!(presenter.chain, chain);
             assert!(presenter.reflection.is_some());
             assert_eq!(
                 presenter.targets.as_ref().unwrap().multisample.is_some(),
@@ -183,11 +191,7 @@ struct ReflectionTarget {
 }
 
 impl Presenter {
-    pub fn new(
-        window: windows_sys::Win32::Foundation::HWND,
-        size: (u32, u32),
-        obs: bool,
-    ) -> Result<Self> {
+    pub fn new(window: windows_sys::Win32::Foundation::HWND, size: (u32, u32)) -> Result<Self> {
         let (device, software) = match create_device(D3D_DRIVER_TYPE_HARDWARE) {
             Ok(device) => (device, false),
             Err(_) => (create_device(D3D_DRIVER_TYPE_WARP)?, true),
@@ -204,13 +208,7 @@ impl Presenter {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            // Legacy HWND capture reads the redirected surface. Keep that surface
-            // populated in OBS mode, even when the game covers the monitor.
-            SwapEffect: if obs {
-                DXGI_SWAP_EFFECT_SEQUENTIAL
-            } else {
-                DXGI_SWAP_EFFECT_FLIP_DISCARD
-            },
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: CHAIN_FLAGS.0 as u32,
             ..Default::default()

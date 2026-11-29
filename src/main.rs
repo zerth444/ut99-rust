@@ -33,37 +33,42 @@ use package::Package;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
     #[cfg(windows)]
-    let (obs, no_sound) = {
-        let mut obs = false;
-        let mut no_sound = false;
-        while let Some(flag) = args.next_if(|arg| arg == "--obs" || arg == "--nosound") {
-            obs |= flag == "--obs";
-            no_sound |= flag == "--nosound";
-        }
-        (obs, no_sound)
-    };
+    let no_sound = args.next_if(|arg| arg == "--nosound").is_some();
+    #[cfg(windows)]
     if args.peek().is_none() {
-        #[cfg(windows)]
-        {
-            let exe = env::current_exe()?;
-            let demo = exe.with_file_name("Maps").join("DM-Deck16][.unr");
-            if demo.is_file() {
-                let bytes = fs::read(&demo)?;
-                let package = Package::read(&bytes)?;
-                let mut map = Map::load(&package, Some(&demo))?;
-                let start = 6.min(map.starts.len() - 1);
-                return Ok(window::show(
-                    &mut map,
-                    start,
-                    &window_title(&demo),
-                    obs,
-                    no_sound,
-                    &demo,
-                    true,
-                    None,
-                )?);
-            }
-        }
+        let maps = env::current_exe()?.with_file_name("Maps");
+        let preferred = maps.join("DM-Deck16][.unr");
+        let map_path = if preferred.is_file() {
+            Some(preferred)
+        } else {
+            fs::read_dir(&maps)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                let name = name.to_ascii_lowercase();
+                                name.starts_with("dm-") && name.ends_with(".unr")
+                            })
+                })
+                .min()
+        };
+        let path = map_path.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Place the executable in the UT GOTY directory beside Maps.",
+            )
+        })?;
+        let bytes = fs::read(&path)?;
+        let mut map = Map::load(&Package::read(&bytes)?, Some(&path))?;
+        let start = 6.min(map.starts.len().saturating_sub(1));
+        window::show(&mut map, start, "UT99 Rust", no_sound, &path, true, None)?;
+        return Ok(());
     }
     let Some(command) = args.next() else {
         print_usage();
@@ -317,8 +322,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             window::show(
                 &mut map,
                 start,
-                &window_title(path),
-                obs,
+                "UT99 Rust",
                 no_sound,
                 path,
                 command == "play",
@@ -331,21 +335,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn window_title(path: &Path) -> String {
-    format!(
-        "UT99 Rust Solo | {}",
-        path.file_stem().unwrap_or_default().to_string_lossy()
-    )
-}
-
 fn print_usage() {
     println!("ut99-rust inspect <package>");
     println!("ut99-rust map-info <map.unr>");
-    println!("ut99-rust [--obs] [--nosound] view <map.unr> [player-start]");
-    println!("ut99-rust [--obs] [--nosound] play <map.unr> [player-start]");
+    println!("ut99-rust [--nosound] view <map.unr> [player-start]");
+    println!("ut99-rust [--nosound] play <map.unr> [player-start]");
     println!(
-        "ut99-rust [--obs] [--nosound] deathmatch <map.unr> [player-start] [bots] [goal] [seconds] [difficulty: 1-3] [dm|tdm|ctf|dom|lms|as]"
+        "ut99-rust [--nosound] deathmatch <map.unr> [player-start] [bots] [goal] [seconds] [difficulty: 1-3] [dm|tdm|ctf|dom|lms|as]"
     );
     println!("ut99-rust capture <map.unr> <output.bmp> [player-start]");
     println!("ut99-rust capture-practice <map.unr> <output.bmp> [player-start]");
