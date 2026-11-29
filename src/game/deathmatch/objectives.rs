@@ -157,8 +157,8 @@ struct ZoneControl {
 
 pub(super) enum FlagNotice {
     Taken(usize),
-    Returned,
-    Captured(usize),
+    Returned(usize),
+    Captured(usize, usize),
     PointTaken(usize, usize, usize),
 }
 
@@ -166,9 +166,9 @@ impl FlagNotice {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Taken(_) => "Flag taken",
-            Self::Returned => "Flag returned",
-            Self::Captured(0) => "Red scored a capture",
-            Self::Captured(_) => "Blue scored a capture",
+            Self::Returned(_) => "Flag returned",
+            Self::Captured(0, _) => "Red scored a capture",
+            Self::Captured(..) => "Blue scored a capture",
             Self::PointTaken(0, ..) => "Red took a control point",
             Self::PointTaken(..) => "Blue took a control point",
         }
@@ -176,8 +176,8 @@ impl FlagNotice {
 
     pub fn sound(&self) -> Option<usize> {
         match *self {
-            Self::Captured(team) => Some(team),
-            Self::Returned => Some(2),
+            Self::Captured(team, _) => Some(team),
+            Self::Returned(_) => Some(2),
             Self::Taken(_) | Self::PointTaken(..) => None,
         }
     }
@@ -244,8 +244,8 @@ impl Objectives {
         map: &Map,
         fighters: &mut [Fighter],
         time: f32,
-    ) -> Option<FlagNotice> {
-        let mut notice = None;
+    ) -> Vec<FlagNotice> {
+        let mut notices = Vec::new();
         if let Some(flags) = &mut self.flags {
             let size = map.objective_art.flag_collision;
             let home_radius = size.radius + crate::collision::PLAYER_RADIUS;
@@ -288,10 +288,10 @@ impl Objectives {
                     } else {
                         FlagState::Held(id)
                     };
-                    notice = Some(if returned {
+                    notices.push(if returned {
                         let stats = &mut fighters[id].stats;
                         stats.returns = stats.returns.saturating_add(1);
-                        FlagNotice::Returned
+                        FlagNotice::Returned(id)
                     } else {
                         FlagNotice::Taken(id)
                     });
@@ -308,7 +308,7 @@ impl Objectives {
                     fighters[owner].score = fighters[owner].score.saturating_add(7);
                     let stats = &mut fighters[owner].stats;
                     stats.captures = stats.captures.saturating_add(1);
-                    notice = Some(FlagNotice::Captured(team));
+                    notices.push(FlagNotice::Captured(team, owner));
                 }
             }
         }
@@ -340,13 +340,13 @@ impl Objectives {
                 zone.owner = Some((team, controller));
                 if changed_team {
                     zone.score_at = time + 2.0;
-                    notice = Some(FlagNotice::PointTaken(team, index, controller));
+                    notices.push(FlagNotice::PointTaken(team, index, controller));
                     let stats = &mut fighters[controller].stats;
                     stats.points_taken = stats.points_taken.saturating_add(1);
                 }
             }
         }
-        notice
+        notices
     }
 
     fn score_control_points(&mut self, time: f32, fighters: &mut [Fighter]) {

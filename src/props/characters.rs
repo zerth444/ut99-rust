@@ -12,6 +12,7 @@ pub struct Character {
     pub name: String,
     pub model: usize,
     pub skins: [Skin; 3],
+    pub portrait: Option<Arc<Texture>>,
 }
 
 pub struct CharacterModel {
@@ -24,8 +25,36 @@ pub struct CharacterModel {
     pub audio: crate::movement::PlayerAudio,
     #[cfg(test)]
     class: &'static str,
-    pub taunts: Vec<Arc<Wave>>,
-    pub team_calls: [Option<Arc<Wave>>; 17],
+    pub voice: VoicePack,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VoiceGroup {
+    Acknowledgment,
+    FriendlyFire,
+    Taunt,
+    Order,
+    Team,
+    Callsign,
+}
+
+pub(crate) struct VoiceLine {
+    pub wave: Arc<Wave>,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub(crate) struct VoicePack([std::collections::BTreeMap<usize, VoiceLine>; 6]);
+
+impl VoicePack {
+    pub(crate) fn line(&self, group: VoiceGroup, index: usize) -> Option<&VoiceLine> {
+        self.0[group as usize].get(&index)
+    }
+
+    pub(crate) fn variant(&self, group: VoiceGroup, seed: usize) -> Option<&VoiceLine> {
+        let lines = &self.0[group as usize];
+        lines.values().nth(seed % lines.len().max(1))
+    }
 }
 
 pub(super) fn supporting_package(name: &str) -> bool {
@@ -195,6 +224,13 @@ pub(super) fn load(
             if palettes[2].iter().all(Option::is_none) {
                 continue;
             }
+            let portrait = if direct {
+                lookup(&format!("{base}Face")).or_else(|| lookup(&format!("{base}-Face")))
+            } else if class == "TBoss" {
+                lookup(&format!("{base}5Xan"))
+            } else {
+                lookup(&format!("{base}5{face_name}"))
+            };
             let name = if !face_name.is_empty() {
                 face_name
             } else if class == "TBoss" && base.eq_ignore_ascii_case("boss") {
@@ -206,6 +242,7 @@ pub(super) fn load(
                 name,
                 model: characters.models.len(),
                 skins: palettes,
+                portrait,
             });
         }
         if roster.is_empty() {
@@ -216,7 +253,7 @@ pub(super) fn load(
             continue;
         }
         let (_, audio) = read_player_class(assets, waves, Some(class_object));
-        let (taunts, team_calls) = find_export(assets, package, voice, "Class")
+        let voice = find_export(assets, package, voice, "Class")
             .map(|voice| voice_samples(assets, waves, voice))
             .unwrap_or_default();
         let decapitation = match class {
@@ -244,8 +281,7 @@ pub(super) fn load(
             audio,
             #[cfg(test)]
             class,
-            taunts,
-            team_calls,
+            voice,
             slots: mesh.triangles.iter().map(|tri| tri.texture).collect(),
         });
         characters.roster.extend(roster);
@@ -325,36 +361,57 @@ fn voice_samples(
     assets: &mut Assets<'_>,
     waves: &mut HashMap<Object, Option<Arc<Wave>>>,
     voice: Object,
-) -> (Vec<Arc<Wave>>, [Option<Arc<Wave>>; 17]) {
-    let (data, export) = assets.object(voice);
-    let mut entries = Vec::new();
-    if let Ok(mut properties) = class_properties(data, export) {
-        while let Ok(Some(mut property)) = properties.next_tag() {
-            if matches!(property.name, "TauntSound" | "OtherSound")
-                && let Ok(reference) = property.value.compact()
-            {
-                entries.push((
-                    property.name == "TauntSound",
-                    property.array_index,
-                    reference,
-                ));
+) -> VoicePack {
+    use VoiceGroup::*;
+    let mut chain = Vec::new();
+    let mut parent = Some(voice);
+    while let Some(object) = parent.filter(|object| !chain.contains(object)) {
+        chain.push(object);
+        let (_, export) = assets.object(object);
+        parent = assets.resolve(object.package, export.superclass);
+    }
+    let mut lines = std::collections::BTreeMap::<(usize, usize), (Option<Object>, String)>::new();
+    for object in chain.into_iter().rev() {
+        let (data, export) = assets.object(object);
+        let Ok(mut props) = class_properties(data, export) else {
+            continue;
+        };
+        let mut references = Vec::new();
+        while let Ok(Some(mut prop)) = props.next_tag() {
+            let (group, sound) = match prop.name.to_ascii_lowercase().as_str() {
+                "acksound" => (Acknowledgment, true),
+                "ackstring" => (Acknowledgment, false),
+                "ffiresound" => (FriendlyFire, true),
+                "ffirestring" => (FriendlyFire, false),
+                "tauntsound" => (Taunt, true),
+                "tauntstring" => (Taunt, false),
+                "ordersound" => (Order, true),
+                "orderstring" => (Order, false),
+                "othersound" => (Team, true),
+                "otherstring" => (Team, false),
+                "namesound" => (Callsign, true),
+                _ => continue,
+            };
+            let key = (group as usize, prop.array_index);
+            if sound {
+                if let Ok(reference) = prop.value.compact() {
+                    references.push((key, reference));
+                }
+            } else if let Ok(text) = prop.value.string(data.version) {
+                lines.entry(key).or_default().1 = text;
             }
         }
-    }
-    entries.sort_unstable_by_key(|&(_, index, _)| index);
-    let mut taunts = Vec::new();
-    let mut calls = std::array::from_fn(|_| None);
-    for (taunt, index, reference) in entries {
-        let object = assets.resolve(voice.package, reference);
-        if let Some(wave) = cached_wave(assets, waves, object) {
-            if taunt {
-                taunts.push(wave);
-            } else if let Some(call) = calls.get_mut(index) {
-                *call = Some(wave);
-            }
+        for (key, reference) in references {
+            lines.entry(key).or_default().0 = assets.resolve(object.package, reference);
         }
     }
-    (taunts, calls)
+    let mut result = VoicePack::default();
+    for ((group, index), (reference, text)) in lines {
+        if let Some(wave) = cached_wave(assets, waves, reference) {
+            result.0[group].insert(index, VoiceLine { wave, text });
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -370,7 +427,11 @@ mod tests {
         assert_eq!(map.characters.models.len(), 8);
         assert!(map.characters.roster.len() >= 70);
         for (index, model) in map.characters.models.iter().enumerate() {
-            assert!(!model.taunts.is_empty(), "{}", model.class);
+            assert!(
+                model.voice.variant(VoiceGroup::Taunt, 0).is_some(),
+                "{}",
+                model.class
+            );
             assert!(
                 model.deaths.iter().all(|clip| clip.frames.len() > 1),
                 "{}",

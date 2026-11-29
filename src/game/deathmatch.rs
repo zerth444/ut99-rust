@@ -10,6 +10,7 @@ pub(crate) mod dm_training;
 mod guidance;
 mod navigation;
 mod objectives;
+mod radio;
 mod timestep;
 pub(crate) mod translocation;
 mod turrets;
@@ -95,7 +96,6 @@ pub struct Fighter {
     decapitated: bool,
     corpse_damage: u16,
     character_name: Option<String>,
-    spoken_at: f32,
     pub team: Option<usize>,
     pub walker: Walker,
     pub yaw: f32,
@@ -173,7 +173,6 @@ impl Fighter {
             decapitated: false,
             corpse_damage: 0,
             character_name: None,
-            spoken_at: f32::NEG_INFINITY,
             previous_body: (walker.position, start.yaw),
             body_yaw: start.yaw,
             turn_velocity: 0.0,
@@ -853,6 +852,7 @@ enum HitKind {
     Impact,
     Shot,
     Headshot,
+    Hammer,
 }
 
 struct Hit {
@@ -1054,6 +1054,7 @@ pub struct Match {
     recent_spawns: Vec<Option<u64>>,
     spawn_sequence: u64,
     announcement: Option<(&'static str, f32)>,
+    radio: radio::Radio,
     first_frag: bool,
     player_frags: (u8, f32),
 }
@@ -1144,6 +1145,7 @@ impl Match {
             recent_spawns: vec![None; map.starts.len()],
             spawn_sequence: 0,
             announcement: None,
+            radio: radio::Radio::default(),
             first_frag: false,
             player_frags: (0, f32::NEG_INFINITY),
         };
@@ -1652,6 +1654,7 @@ impl Match {
         self.restore_map(map);
         self.objectives = objectives::Objectives::new(map, self.rules.mode, self.rules.seconds);
         self.announcement = None;
+        self.radio = radio::Radio::default();
         self.first_frag = false;
         self.player_frags = (0, f32::NEG_INFINITY);
         self.recent_spawns.fill(None);
@@ -1880,6 +1883,28 @@ impl Match {
         self.fighters[0]
             .fell_at
             .map(|at| (at + RESPAWN_DELAY - self.time).max(0.0))
+    }
+
+    pub(crate) fn speech<'a>(
+        &'a self,
+        map: &'a Map,
+    ) -> Option<(
+        String,
+        &'a str,
+        Option<usize>,
+        Option<&'a crate::texture::Texture>,
+    )> {
+        let message = self.radio.caption(self.time)?;
+        let fighter = self.fighters.get(message.speaker)?;
+        let portrait = fighter
+            .character(map)
+            .and_then(|(character, _)| character.portrait.as_deref());
+        Some((
+            self.fighter_label(message.speaker),
+            message.text.as_str(),
+            fighter.team,
+            portrait,
+        ))
     }
 
     pub fn announcement(&self) -> Option<&'static str> {
@@ -2381,7 +2406,6 @@ impl Match {
                     let mut respawned = self.spawn_at(map, spawn);
                     respawned.character = self.fighters[id].character;
                     respawned.character_name = self.fighters[id].character_name.take();
-                    respawned.spoken_at = self.fighters[id].spoken_at;
                     respawned.score = self.fighters[id].score;
                     respawned.deaths = self.fighters[id].deaths;
                     respawned.stats = self.fighters[id].stats;
@@ -2681,19 +2705,23 @@ impl Match {
             }
         }
         self.objectives.fall_dropped_flags(map, dt, self.kill_z);
-        if let Some(notice) = self.objectives.tick(map, &mut self.fighters, self.time) {
+        for notice in self.objectives.tick(map, &mut self.fighters, self.time) {
             self.announcement = Some((notice.message(), self.time + 2.0));
-            if let Some(wave) = notice
+            let wave = notice
                 .sound()
-                .and_then(|index| map.ctf_announcer[index].as_ref())
-            {
-                sounds.push(wave.clone());
+                .and_then(|index| map.ctf_announcer[index].clone());
+            match notice {
+                objectives::FlagNotice::Taken(id) => self.say(map, id, radio::Call::Team(2, 10.0)),
+                objectives::FlagNotice::Returned(id) => {
+                    self.say(map, id, radio::Call::Team(8, 20.0));
+                    sounds.extend(wave);
+                }
+                objectives::FlagNotice::Captured(_, id) => self.report_capture(id, wave),
+                objectives::FlagNotice::PointTaken(_, _, id) => {
+                    self.say(map, id, radio::Call::Team(11, 15.0))
+                }
             }
-            if let objectives::FlagNotice::Taken(carrier) = notice {
-                self.bot_voice(map, carrier, Some(2), &mut sounds);
-            }
-            if let objectives::FlagNotice::PointTaken(_, index, owner) = notice {
-                self.bot_voice(map, owner, Some(11), &mut sounds);
+            if let objectives::FlagNotice::PointTaken(_, index, _) = notice {
                 sounds.extend_at(
                     map.objective_art.control_sound.iter().cloned(),
                     map.control_points[index].position,
@@ -2913,6 +2941,8 @@ impl Match {
             self.fighters[0].wait_for_fire_release = command.primary || command.alternate;
             self.guidance_lost_until = self.time + 0.3;
         }
+        self.radio_awareness(map);
+        self.radio.update(self.time, &mut sounds);
         sounds
     }
 
@@ -3200,13 +3230,26 @@ impl Match {
         } else if let Some((victim, at)) = pawn {
             let offset = start + delta * at - camera.position;
             let damage = super::hammer_damage(alternate, offset.dot(offset).sqrt(), charge);
+            let teammate = allied(self.fighters[id].team, self.fighters[victim].team);
+            let impulse = if teammate {
+                let force = if alternate {
+                    30_000.0 * offset.dot(offset).sqrt() / 180.0
+                } else if damage > 0 {
+                    66_000.0 * charge.min(1.5)
+                } else {
+                    0.0
+                };
+                forward * (force / map.collision.profile.mass.max(1.0))
+            } else {
+                forward * (f32::from(damage) * 3.4)
+            };
             hits.push(Hit {
-                kind: HitKind::Impact,
+                kind: HitKind::Hammer,
                 bypass_armor: false,
                 victim,
                 owner: Some(id),
                 damage: damage * scale,
-                impulse: forward * (f32::from(damage) * 3.4),
+                impulse,
             });
         } else if let Some((point, normal)) = wall {
             let offset = point - camera.position;
@@ -4756,6 +4799,19 @@ impl Match {
         if hit.owner.is_some_and(|owner| {
             owner != hit.victim && allied(self.fighters[owner].team, self.fighters[hit.victim].team)
         }) {
+            let victim = &mut self.fighters[hit.victim];
+            if victim.health > 0 {
+                if hit.kind == HitKind::Hammer {
+                    let mut impulse = hit.impulse;
+                    if victim.walker.grounded {
+                        impulse.2 = impulse.2.max(0.4 * impulse.dot(impulse).sqrt());
+                    }
+                    victim.walker.add_velocity(impulse);
+                }
+                if hit.damage > 0 {
+                    self.say(map, hit.victim, radio::Call::FriendlyFire);
+                }
+            }
             return;
         }
         let victim = &mut self.fighters[hit.victim];
@@ -4834,6 +4890,9 @@ impl Match {
         let since_pain = self.time - victim.hurt_at;
         victim.hurt_at = self.time;
         if victim.health > 0 {
+            let needs_backup = self.rules.mode.team_based()
+                && hit.owner.is_some_and(|owner| owner != hit.victim)
+                && (victim.health < 35 || self.objectives.carries_flag(hit.victim));
             if since_pain > 0.37 {
                 let slot = (usize::from(hit.damage) / 12).min(3);
                 let sound = victim.actor_audio(map).pain[slot]
@@ -4845,6 +4904,9 @@ impl Match {
                     CONTACT_SOUND_RADIUS,
                     0.8,
                 );
+            }
+            if needs_backup {
+                self.say(map, hit.victim, radio::Call::Team(4, 15.0));
             }
             return;
         }
@@ -4859,7 +4921,7 @@ impl Match {
         victim.charge = None;
         victim.fell_at = Some(self.time);
         let overkill = damage.saturating_sub(health_before);
-        let gibs = hit.kind == HitKind::Impact
+        let gibs = matches!(hit.kind, HitKind::Impact | HitKind::Hammer)
             && hit.damage != u16::MAX
             && (overkill > 80
                 || (overkill > 40 && dm_training::gibs::roll(&mut self.gib_seed) < 0.6));
@@ -4886,15 +4948,18 @@ impl Match {
             CONTACT_SOUND_RADIUS,
             1.0,
         );
-        if cannon {
-            return;
-        }
         let owner = hit.owner.or_else(|| {
             victim
                 .last_hostile_impulse
                 .filter(|&(_, at)| self.time - at <= ENVIRONMENT_CREDIT_WINDOW)
                 .map(|(owner, _)| owner)
         });
+        if self.mode().team_based() {
+            self.report_teammate_down(map, hit.victim);
+        }
+        if cannon {
+            return;
+        }
         if let Some(owner) = owner.filter(|&owner| owner != hit.victim) {
             let enemy = !allied(self.fighters[owner].team, self.fighters[hit.victim].team);
             let carrier_bonus = enemy && self.objectives.carries_flag(hit.victim);
@@ -4927,7 +4992,7 @@ impl Match {
                 self.announce(map, 0, "FIRST BLOOD", sounds);
             }
             if enemy && owner != 0 {
-                self.bot_voice(map, owner, None, sounds);
+                self.say(map, owner, radio::Call::Taunt);
             }
             if owner == 0 && enemy {
                 if hit.kind == HitKind::Headshot {
@@ -4954,45 +5019,6 @@ impl Match {
                 && let Some(team) = self.fighters[hit.victim].team
             {
                 self.objectives.scores[team] = self.objectives.scores[team].saturating_sub(1);
-            }
-        }
-    }
-
-    fn bot_voice(
-        &mut self,
-        map: &Map,
-        id: usize,
-        team_call: Option<usize>,
-        sounds: &mut SoundEvents,
-    ) {
-        let local_team = self.fighters[0].team;
-        let fighter = &mut self.fighters[id];
-        if id == 0 || (team_call != Some(2) && self.time - fighter.spoken_at < 7.0) {
-            return;
-        }
-        let Some((_, model)) = fighter.character(map) else {
-            return;
-        };
-        let sample = if let Some(call) = team_call {
-            model.team_calls[call].as_ref()
-        } else {
-            model
-                .taunts
-                .get((usize::from(fighter.stats.kills) + id) % model.taunts.len().max(1))
-        };
-        if let Some(sample) = sample {
-            fighter.spoken_at = self.time;
-            if team_call.is_some() {
-                if fighter.team == local_team {
-                    sounds.push(sample.clone());
-                }
-            } else {
-                sounds.extend_at(
-                    std::iter::once(sample.clone()),
-                    fighter.walker.position,
-                    CONTACT_SOUND_RADIUS,
-                    0.9,
-                );
             }
         }
     }
@@ -5040,6 +5066,7 @@ impl Match {
             return;
         }
         if let Some((round, data)) = self.assault.as_mut().zip(map.assault.as_ref()) {
+            let completed = round.completed();
             round.damage(
                 data,
                 target,
@@ -5048,6 +5075,9 @@ impl Match {
                 self.fighters[owner].team == Some(round.attack_team),
                 damage_type,
             );
+            if round.completed() > completed {
+                self.say(map, owner, radio::Call::Team(16, 15.0));
+            }
         }
     }
 
@@ -6710,6 +6740,126 @@ mod tests {
             .grant_ammo(&map.arsenal, Weapon::Redeemer, 1);
         player.weapon = Weapon::Redeemer;
         (map, game)
+    }
+
+    #[test]
+    #[ignore = "requires local GOTY assets"]
+    fn hammer_pushes_a_teammate_and_plays_the_matching_radio_caption() {
+        use crate::props::characters::VoiceGroup;
+        let (map, mut game) = flight_fixture();
+        game.time = 3.0;
+        game.fighters[0].team = Some(0);
+        game.fighters[1].team = Some(0);
+        game.fighters[0].yaw = 0.0;
+        game.fighters[0].weapon = Weapon::Hammer;
+        game.fighters[1].walker = Walker::spawn(&map.collision, Vec3(62.0, 0.0, 39.2));
+        let voice = &game.fighters[1].character(&map).unwrap().1.voice;
+        let line = voice.variant(VoiceGroup::FriendlyFire, 4).unwrap();
+        let mut hits = Vec::new();
+        let mut sounds = SoundEvents::default();
+        game.fire_hammer(
+            &map,
+            0,
+            Command {
+                alternate: true,
+                ..Command::default()
+            },
+            &mut hits,
+            &mut sounds,
+        );
+        assert_eq!(hits.len(), 1);
+        let hit = hits.pop().unwrap();
+        assert_eq!(hit.victim, 1);
+        game.apply_hit(&map, hit, &mut sounds);
+        game.radio.update(game.time, &mut sounds);
+        assert_eq!(game.fighters[1].health, 100);
+        let velocity = game.fighters[1].walker.velocity();
+        assert!(velocity.0 > 40.0 && velocity.2 > 10.0, "{velocity:?}");
+        assert!(
+            sounds
+                .waves()
+                .any(|wave| std::sync::Arc::ptr_eq(wave, &line.wave))
+        );
+        let (name, caption, team, portrait) = game.speech(&map).unwrap();
+        assert_eq!(name, game.fighter_label(1));
+        assert!(!caption.is_empty());
+        assert_eq!(caption, line.text);
+        assert_eq!(team, Some(0));
+        assert!(portrait.is_some());
+
+        game.time = 6.0;
+        game.fighters[0].hammer_charge = Some(4.0);
+        game.fighters[1].walker = Walker::spawn(&map.collision, Vec3(62.0, 0.0, 39.2));
+        game.fire_hammer(&map, 0, Command::default(), &mut hits, &mut sounds);
+        assert_eq!(hits.len(), 1);
+        let hit = hits.pop().unwrap();
+        assert_eq!(hit.victim, 1);
+        game.apply_hit(&map, hit, &mut sounds);
+        let charged = game.fighters[1].walker.velocity();
+        assert!(
+            charged.0 > velocity.0 && charged.2 > velocity.2,
+            "{charged:?}"
+        );
+        assert_eq!(game.fighters[1].health, 100);
+    }
+
+    #[test]
+    #[ignore = "requires local GOTY assets"]
+    fn radio_filters_teams_and_keeps_capture_speaker_with_the_audio() {
+        let (map, mut game) = flight_fixture();
+        game.fighters[0].team = Some(0);
+        game.fighters[1].team = Some(1);
+        let mut sounds = SoundEvents::default();
+        game.say(&map, 1, radio::Call::Team(2, 10.0));
+        game.radio.update(game.time, &mut sounds);
+        assert!(game.speech(&map).is_none());
+        assert_eq!(sounds.len(), 0);
+
+        game.fighters[1].team = Some(0);
+        let bot_model = game.fighters[1].character(&map).unwrap().1;
+        for (index, wait) in [
+            (2, 10.0),
+            (13, 25.0),
+            (12, 10.0),
+            (14, 15.0),
+            (5, 10.0),
+            (10, 10.0),
+        ] {
+            let wave = bot_model
+                .voice
+                .line(crate::props::characters::VoiceGroup::Team, index)
+                .unwrap_or_else(|| panic!("missing stock team call {index}"));
+            game.time += 4.0;
+            game.say(&map, 1, radio::Call::Team(index, wait));
+            game.radio.update(game.time, &mut sounds);
+            let (_, text, _, _) = game.speech(&map).expect("active team call");
+            assert_eq!(text, wave.text, "team call {index}");
+            assert!(!text.trim().is_empty(), "team call {index} has no caption");
+            assert!(
+                sounds
+                    .waves()
+                    .any(|w| std::sync::Arc::ptr_eq(w, &wave.wave))
+            );
+        }
+        game.report_capture(1, None);
+        game.radio.update(game.time, &mut sounds);
+        let (speaker, text, _, _) = game.speech(&map).unwrap();
+        assert_eq!(speaker, game.fighter_label(1));
+        assert_eq!(text, "Flag captured");
+
+        let hud = crate::hud::Hud::new();
+        let mut frame = crate::render::Frame::new();
+        hud.draw_deathmatch(&mut frame, &game, &map, false, true, "");
+        let speaking = frame.pixels.clone();
+        game.time += 4.0;
+        frame.pixels.fill(0);
+        hud.draw_deathmatch(&mut frame, &game, &map, false, true, "");
+        assert!(game.speech(&map).is_none());
+        let changed = (15..92)
+            .flat_map(|y| (6..170).map(move |x| y * frame.width + x))
+            .filter(|&index| speaking[index] != frame.pixels[index])
+            .count();
+        assert!(changed > 1_000, "radio panel changed {changed} pixels");
     }
 
     #[test]

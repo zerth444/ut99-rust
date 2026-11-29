@@ -60,6 +60,7 @@ impl Hud {
             }
             return;
         }
+        self.draw_speech(frame, game, map, scale);
         let has_art = map.hud.ready();
         let has_guidance_art = map
             .arsenal
@@ -331,6 +332,53 @@ impl Hud {
                 scale,
                 &format!("Picked up {name}"),
                 white,
+            );
+        }
+    }
+
+    fn draw_speech(&self, frame: &mut Frame, game: &Match, map: &Map, scale: f32) {
+        let Some((name, text, team, portrait)) = game.speech(map) else {
+            return;
+        };
+        let px = |size: f32| (size * scale).round() as i32;
+        let x = px(14.0);
+        let y = px(32.0);
+        let width = px(340.0).min(frame.width as i32 - 2 * x);
+        let inset = px(9.0);
+        let portrait_size = px(44.0);
+        let portrait_width = if portrait.is_some() {
+            portrait_size + inset
+        } else {
+            0
+        };
+        let text_x = x + inset + portrait_width;
+        let lines = self.wrap_lines(text, width - 2 * inset - portrait_width, scale);
+        let height = px(25.0 + 16.0 * lines.len() as f32).max(portrait_size + 2 * inset);
+        let accent = match team {
+            Some(0) => [1.0, 0.44, 0.40],
+            Some(1) => [0.50, 0.72, 1.0],
+            _ => [0.82, 0.88, 0.92],
+        };
+        frame.shade([x, y, width, height], [0.025, 0.040, 0.052], 0.92);
+        frame.solid([x, y, px(2.0).max(1), height], accent);
+        if let Some(portrait) = portrait {
+            let (w, h) = portrait.size();
+            frame.tile(
+                portrait.image(0.0),
+                [x + inset, y + inset, portrait_size, portrait_size],
+                [0.0, 0.0, w, h],
+                [1.0; 3],
+            );
+        }
+        self.text(frame, text_x, y + px(7.0), scale, &name, accent);
+        for (index, line) in lines.iter().enumerate() {
+            self.text(
+                frame,
+                text_x,
+                y + px(24.0 + index as f32 * 16.0),
+                scale,
+                line,
+                [0.94, 0.97, 1.0],
             );
         }
     }

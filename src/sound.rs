@@ -34,6 +34,7 @@ enum SoundSlot {
     BioCharge(usize),
     Tutorial,
     Announcer,
+    Radio,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +79,15 @@ impl SoundEvents {
             gain: 1.0,
             source: None,
             slot: Some(SoundSlot::Announcer),
+        });
+    }
+
+    pub(crate) fn radio(&mut self, wave: Arc<Wave>) {
+        self.0.push(SoundEvent {
+            wave,
+            gain: 1.0,
+            source: None,
+            slot: Some(SoundSlot::Radio),
         });
     }
 
