@@ -4,6 +4,10 @@
 
 Код проекта распространяется по [лицензии MIT](LICENSE). Права на оригинальные ресурсы Unreal Tournament принадлежат их правообладателям.
 
+## Скачать и играть
+
+Скачайте `UT99-Rust-Windows-x64.exe` со страницы релиза и запустите на Windows 10 или 11 (x64). На первом запуске подтвердите условия Epic Games. Клиент скачает и распакует данные GOTY из источников, указанных OldUnreal, установит декодер музыки и откроет главное меню. Понадобится интернет и около 2 ГБ свободного места. При следующих запусках клиент использует сохранённые файлы из `%LOCALAPPDATA%\UT99 Rust\GOTY`. [Скачать релиз](https://github.com/zerth444/ut99-rust/releases/latest) · [Источники OldUnreal](https://www.oldunreal.com/downloads/unrealtournament/full-game-installers/)
+
 ## Скриншоты
 
 ![Facing Worlds — пламя факелов и отражения на полу базы](docs/screenshots/facing-worlds-base.png)

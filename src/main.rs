@@ -19,6 +19,8 @@ mod render;
 mod script;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod setup;
 mod sound;
 mod teleport;
 mod texture;
@@ -36,34 +38,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let no_sound = args.next_if(|arg| arg == "--nosound").is_some();
     #[cfg(windows)]
     if args.peek().is_none() {
-        let maps = env::current_exe()?.with_file_name("Maps");
-        let preferred = maps.join("DM-Deck16][.unr");
-        let map_path = if preferred.is_file() {
-            Some(preferred)
-        } else {
-            fs::read_dir(&maps)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file()
-                        && path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                let name = name.to_ascii_lowercase();
-                                name.starts_with("dm-") && name.ends_with(".unr")
-                            })
-                })
-                .min()
+        let path = match setup::startup_map() {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                setup::dialog(
+                    &error.to_string(),
+                    "UT99 Rust",
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                );
+                return Err(error.into());
+            }
         };
-        let path = map_path.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "Place the executable in the UT GOTY directory beside Maps.",
-            )
-        })?;
         let bytes = fs::read(&path)?;
         let mut map = Map::load(&Package::read(&bytes)?, Some(&path))?;
         let start = 6.min(map.starts.len().saturating_sub(1));
